@@ -96,7 +96,6 @@ fn state_change_consumer() -> HandlerResult<()> {
     assert!(result.is_success());
     assert_eq!(consumer.bytecodes, 0);
     assert_eq!(consumer.account_changes, 0);
-    assert_eq!(consumer.storage_wipes, 0);
     assert_eq!(consumer.storage_changes.len(), 1);
     assert_eq!(
         *storage_change,
@@ -257,7 +256,6 @@ pub fn configured_custom_version() -> Version {
 struct ExampleStateConsumer {
     bytecodes: usize,
     account_changes: usize,
-    storage_wipes: usize,
     storage_changes: Vec<StorageChange>,
 }
 
@@ -271,11 +269,6 @@ impl StateChangeSink for ExampleStateConsumer {
 
     fn account(&mut self, _change: AccountChangeRef<'_>) -> Result<(), Self::Error> {
         self.account_changes += 1;
-        Ok(())
-    }
-
-    fn storage_wipe(&mut self, _address: Address) -> Result<(), Self::Error> {
-        self.storage_wipes += 1;
         Ok(())
     }
 

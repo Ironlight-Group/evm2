@@ -6,12 +6,12 @@ use super::{
 use crate::{
     bytecode::Bytecode,
     interpreter::Word,
-    storage_key::{AccountKeyMap, StorageKey, WordIndexMap, account_key},
+    storage_key::{AccountKeyMap, StorageKey, WordIndexMap},
 };
 use alloc::vec::Vec;
 use alloy_primitives::{
     Address, B256,
-    map::{AddressMap, AddressSet, B256Map, hash_map},
+    map::{AddressMap, B256Map, hash_map},
 };
 use core::convert::Infallible;
 
@@ -20,9 +20,7 @@ use core::convert::Infallible;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BlockStateAccumulator {
     accounts: AddressMap<Tracked<Option<AccountInfo>>>,
-    storage_wipes: AddressSet,
-    /// Storage deltas keyed by account, then slot. Accounts have no empty slot maps, so wiping or
-    /// recreating an account touches only its own slots.
+    /// Storage deltas keyed by account, then slot. Accounts have no empty slot maps.
     storage: AccountKeyMap<WordIndexMap<Tracked<Word>>>,
     code: B256Map<Bytecode>,
 }
@@ -37,10 +35,7 @@ impl BlockStateAccumulator {
     /// Returns whether the accumulator contains no state changes.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.accounts.is_empty()
-            && self.storage_wipes.is_empty()
-            && self.storage.is_empty()
-            && self.code.is_empty()
+        self.accounts.is_empty() && self.storage.is_empty() && self.code.is_empty()
     }
 
     /// Returns account deltas with addresses in arbitrary map order.
@@ -49,20 +44,7 @@ impl BlockStateAccumulator {
         self.accounts.iter().map(|(&address, delta)| (address, delta))
     }
 
-    /// Returns storage-wipe addresses in arbitrary set order.
-    ///
-    /// An account deleted by the block is not listed: its deletion already wipes its storage.
-    #[inline]
-    pub fn storage_wipes(&self) -> impl Iterator<Item = Address> + '_ {
-        self.storage_wipes.iter().copied().filter(|address| {
-            self.accounts.get(address).is_none_or(|delta| delta.current.is_some())
-        })
-    }
-
     /// Returns storage deltas with storage keys in arbitrary map order.
-    ///
-    /// If a slot's address appears in [`Self::storage_wipes`], consumers should apply the wipe
-    /// before this slot and treat [`Tracked::current`] as the value to write after the wipe.
     #[inline]
     pub fn storage(&self) -> impl Iterator<Item = (StorageKey, &Tracked<Word>)> {
         self.storage.iter().flat_map(|(&account, words)| {
@@ -83,13 +65,6 @@ impl BlockStateAccumulator {
         accounts
     }
 
-    /// Returns storage-wipe addresses sorted by address.
-    pub fn storage_wipes_sorted(&self) -> Vec<Address> {
-        let mut storage_wipes = self.storage_wipes().collect::<Vec<_>>();
-        storage_wipes.sort_unstable();
-        storage_wipes
-    }
-
     /// Returns storage deltas with storage keys sorted by address and slot.
     pub fn storage_sorted(&self) -> Vec<(StorageKey, &Tracked<Word>)> {
         let mut storage = self.storage().collect::<Vec<_>>();
@@ -99,8 +74,8 @@ impl BlockStateAccumulator {
 
     /// Returns bytecode entries sorted by code hash.
     ///
-    /// The counterpart to [`Self::accounts_sorted`], [`Self::storage_sorted`], and
-    /// [`Self::storage_wipes_sorted`]: [`Self::code`] iterates a map, so a consumer
+    /// The counterpart to [`Self::accounts_sorted`] and [`Self::storage_sorted`]: [`Self::code`]
+    /// iterates a map, so a consumer
     /// that needs a deterministic enumeration of the whole accumulator would
     /// otherwise have to sort this one collection itself.
     pub fn code_sorted(&self) -> Vec<(&B256, &Bytecode)> {
@@ -122,9 +97,6 @@ impl StateChangeSink for BlockStateAccumulator {
     fn account(&mut self, change: AccountChangeRef<'_>) -> Result<(), Self::Error> {
         let original = change.original.map(AccountInfo::clone_no_code);
         let current = change.current.map(AccountInfo::clone_no_code);
-        let deletes_account = current.is_none();
-        let mut created = false;
-
         match self.accounts.entry(change.address) {
             hash_map::Entry::Occupied(mut entry) => {
                 let delta = entry.get_mut();
@@ -135,52 +107,14 @@ impl StateChangeSink for BlockStateAccumulator {
             }
             hash_map::Entry::Vacant(entry) => {
                 if original != current {
-                    created = original.is_none();
                     entry.insert(Tracked::from_parts(original, current));
                 }
             }
         }
-
-        if deletes_account {
-            // A delta left after a deletion means the account existed before the block, so its
-            // pre-block storage is destroyed. The marker stays so a later revival still wipes it.
-            if self.accounts.contains_key(&change.address) {
-                self.storage_wipes.insert(change.address);
-            } else {
-                self.storage_wipes.remove(&change.address);
-            }
-            self.storage.remove(&account_key(&change.address));
-        } else if created {
-            // Only a newly created delta can have slots recorded against pre-block storage: while
-            // the delta exists, `storage` and `storage_wipe` already treat the account as created.
-            if let hash_map::Entry::Occupied(mut entry) =
-                self.storage.entry(account_key(&change.address))
-            {
-                entry.get_mut().retain(|_, delta| {
-                    delta.original = Word::ZERO;
-                    !delta.current.is_zero()
-                });
-                if entry.get().is_empty() {
-                    entry.remove();
-                }
-            }
-            self.storage_wipes.remove(&change.address);
-        }
-        Ok(())
-    }
-
-    fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
-        let record_wipe = self.accounts.get(&address).is_none_or(|delta| delta.original.is_some());
-        if record_wipe {
-            self.storage_wipes.insert(address);
-        }
-        self.storage.remove(&account_key(&address));
         Ok(())
     }
 
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
-        // The key names no address, so a wipe or a creation of its account does not change how
-        // the delta is kept.
         let slots = self.storage.entry(change.account).or_default();
         match slots.entry(change.word) {
             hash_map::Entry::Occupied(mut entry) => {
@@ -206,19 +140,12 @@ impl StateChangeSink for BlockStateAccumulator {
 impl StateChangeSource for BlockStateAccumulator {
     #[inline]
     fn visit<S: StateChangeSink>(&self, sink: &mut S) -> Result<(), S::Error> {
-        visit_block_changes(
-            &self.accounts,
-            &self.storage_wipes_sorted(),
-            &self.storage,
-            &self.code,
-            sink,
-        )
+        visit_block_changes(&self.accounts, &self.storage, &self.code, sink)
     }
 }
 
 fn visit_block_changes<S: StateChangeSink>(
     accounts: &AddressMap<Tracked<Option<AccountInfo>>>,
-    storage_wipes: &[Address],
     storage: &AccountKeyMap<WordIndexMap<Tracked<Word>>>,
     code: &B256Map<Bytecode>,
     sink: &mut S,
@@ -227,10 +154,6 @@ fn visit_block_changes<S: StateChangeSink>(
     code_entries.sort_by_key(|(code_hash, _)| **code_hash);
     for (&code_hash, code) in code_entries {
         sink.bytecode(code_hash, code)?;
-    }
-
-    for &address in storage_wipes {
-        sink.storage_wipe(address)?;
     }
 
     let mut storage_accounts = storage.iter().collect::<Vec<_>>();
@@ -312,15 +235,12 @@ mod tests {
         address: Address,
         original: Option<AccountInfo>,
         current: Option<AccountInfo>,
-        wiped: bool,
         slots: U256Map<StorageSlot>,
     ) -> PendingState {
         let mut pending = PendingState::default();
-        pending.accounts.insert(address, Account::new(original, current));
-        if wiped || !slots.is_empty() {
-            pending.accounts.entry(address).or_default().storage =
-                StorageOverlay { wiped, slots, _non_exhaustive: () };
-        }
+        let mut account = Account::new(original, current);
+        account.storage = StorageOverlay { slots, _non_exhaustive: () };
+        pending.accounts.insert(address, account);
         pending
     }
 
@@ -343,27 +263,23 @@ mod tests {
     }
 
     #[test]
-    fn block_accumulator_collapses_create_then_delete() {
+    fn block_accumulator_collapses_create_then_delete_and_keeps_words() {
         let address = Address::repeat_byte(0x50);
         let key = 1;
         let created = AccountInfo::default().with_nonce(1);
         let mut accumulator = BlockStateAccumulator::new();
 
-        let create = changes(
-            address,
-            None,
-            Some(created.clone()),
-            true,
-            slot(key, Word::ZERO, Word::from(7)),
-        );
-        create.visit(&mut accumulator).expect("block accumulator is infallible");
-
-        let delete = changes(address, Some(created), None, true, U256Map::default());
-        delete.visit(&mut accumulator).expect("block accumulator is infallible");
+        changes(address, None, Some(created.clone()), slot(key, Word::ZERO, Word::from(7)))
+            .visit(&mut accumulator)
+            .expect("block accumulator is infallible");
+        changes(address, Some(created), None, U256Map::default())
+            .visit(&mut accumulator)
+            .expect("block accumulator is infallible");
 
         assert!(accumulator.accounts_sorted().is_empty());
-        assert!(accumulator.storage_wipes_sorted().is_empty());
-        assert!(accumulator.storage_sorted().is_empty());
+        let storage = accumulator.storage_sorted();
+        let storage: Vec<_> = storage.iter().map(|(key, delta)| (key.word(), **delta)).collect();
+        assert_eq!(storage, [(key, Tracked::from_parts(Word::ZERO, Word::from(7)))]);
     }
 
     #[test]
@@ -374,23 +290,17 @@ mod tests {
         let recreated = AccountInfo::default().with_nonce(1);
         let mut accumulator = BlockStateAccumulator::new();
 
-        let delete = changes(address, Some(original.clone()), None, true, U256Map::default());
+        let delete = changes(address, Some(original.clone()), None, U256Map::default());
         delete.visit(&mut accumulator).expect("block accumulator is infallible");
 
-        let create = changes(
-            address,
-            None,
-            Some(recreated.clone()),
-            true,
-            slot(key, Word::ZERO, Word::from(7)),
-        );
+        let create =
+            changes(address, None, Some(recreated.clone()), slot(key, Word::ZERO, Word::from(7)));
         create.visit(&mut accumulator).expect("block accumulator is infallible");
 
         let accounts = accumulator.accounts_sorted();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].1.original.as_ref(), Some(&original));
         assert_eq!(accounts[0].1.current.as_ref(), Some(&recreated));
-        assert_eq!(accumulator.storage_wipes_sorted(), [address]);
 
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);
@@ -401,7 +311,6 @@ mod tests {
     /// A change a sink observed, in arrival order.
     #[derive(Debug, Eq, PartialEq)]
     enum Event {
-        Wipe(Address),
         Storage { account: AccountKey, word: WordIndex, original: Word, current: Word },
         Account { address: Address, original: Option<AccountInfo>, current: Option<AccountInfo> },
     }
@@ -418,11 +327,6 @@ mod tests {
                 original: change.original.cloned(),
                 current: change.current.cloned(),
             });
-            Ok(())
-        }
-
-        fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
-            self.0.push(Event::Wipe(address));
             Ok(())
         }
 
@@ -445,17 +349,14 @@ mod tests {
 
     #[test]
     fn block_accumulator_emits_only_the_deletion_for_deleted_account() {
-        // The deletion wipes the account's storage at a sink by itself, so a sink sees no
-        // separate wipe even though the accumulator keeps the marker for a later revival.
         let address = Address::from([0x58; 20]);
         let original = AccountInfo::default().with_balance(Word::from(3));
         let mut accumulator = BlockStateAccumulator::new();
 
-        changes(address, Some(original.clone()), None, true, U256Map::default())
+        changes(address, Some(original.clone()), None, U256Map::default())
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
 
-        assert!(accumulator.storage_wipes_sorted().is_empty());
         assert_eq!(
             emitted(&accumulator),
             [Event::Account { address, original: Some(original), current: None }]
@@ -463,49 +364,38 @@ mod tests {
     }
 
     #[test]
-    fn block_accumulator_keeps_wipe_when_deleted_account_is_revived() {
+    fn block_accumulator_emits_only_the_info_of_a_revived_account() {
         // Selfdestruct followed by a revival in a later transaction of the same block (a plain
-        // transfer or a re-create): the revived account is a live account, which does not wipe
-        // storage at a sink by itself, so the sink must still see the wipe.
+        // transfer or a re-create). Storage carries no status, so the sink sees no storage.
         let address = Address::repeat_byte(0x55);
         let original = AccountInfo::default().with_balance(Word::from(3));
         let revived = AccountInfo::default().with_balance(Word::ONE);
         let mut accumulator = BlockStateAccumulator::new();
 
-        changes(address, Some(original.clone()), None, true, U256Map::default())
+        changes(address, Some(original.clone()), None, U256Map::default())
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
-        changes(address, None, Some(revived.clone()), false, U256Map::default())
+        changes(address, None, Some(revived.clone()), U256Map::default())
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
-
-        assert_eq!(accumulator.storage_wipes_sorted(), [address]);
         assert_eq!(
             emitted(&accumulator),
-            [
-                Event::Wipe(address),
-                Event::Account {
-                    address,
-                    original: Some(original.clone()),
-                    current: Some(revived)
-                },
-            ]
+            [Event::Account { address, original: Some(original.clone()), current: Some(revived) }]
         );
 
-        // Reviving back to a value equal to the original collapses the account delta, but the
-        // wipe still stands: the account's pre-block storage was destroyed.
+        // Reviving back to the original collapses the account delta.
         let mut collapsing = BlockStateAccumulator::new();
-        changes(address, Some(original.clone()), None, true, U256Map::default())
+        changes(address, Some(original.clone()), None, U256Map::default())
             .visit(&mut collapsing)
             .expect("block accumulator is infallible");
-        changes(address, None, Some(original), false, U256Map::default())
+        changes(address, None, Some(original), U256Map::default())
             .visit(&mut collapsing)
             .expect("block accumulator is infallible");
-        assert_eq!(emitted(&collapsing), [Event::Wipe(address)]);
+        assert!(collapsing.is_empty());
     }
 
     #[test]
-    fn block_accumulator_emits_wipe_and_new_slots_when_deleted_account_is_recreated() {
+    fn block_accumulator_keeps_earlier_words_when_deleted_account_is_recreated() {
         let address = Address::from([0x59; 20]);
         let (kept, rewritten) = (1, 2);
         let original = AccountInfo::default().with_balance(Word::from(3));
@@ -517,28 +407,26 @@ mod tests {
             address,
             Some(original.clone()),
             Some(original.clone()),
-            false,
             slot(kept, Word::from(5), Word::from(6)),
         )
         .visit(&mut accumulator)
         .expect("block accumulator is infallible");
-        changes(address, Some(original.clone()), None, true, U256Map::default())
+        changes(address, Some(original.clone()), None, U256Map::default())
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
-        changes(
-            address,
-            None,
-            Some(recreated.clone()),
-            true,
-            slot(rewritten, Word::ZERO, Word::from(7)),
-        )
-        .visit(&mut accumulator)
-        .expect("block accumulator is infallible");
+        changes(address, None, Some(recreated.clone()), slot(rewritten, Word::ZERO, Word::from(7)))
+            .visit(&mut accumulator)
+            .expect("block accumulator is infallible");
 
         assert_eq!(
             emitted(&accumulator),
             [
-                Event::Wipe(address),
+                Event::Storage {
+                    account: account_key(&address),
+                    word: kept,
+                    original: Word::from(5),
+                    current: Word::from(6),
+                },
                 Event::Storage {
                     account: account_key(&address),
                     word: rewritten,
@@ -551,64 +439,22 @@ mod tests {
     }
 
     #[test]
-    fn block_accumulator_keeps_nonzero_write_after_storage_wipe() {
-        let address = Address::repeat_byte(0x52);
-        let key = 1;
-        let original = AccountInfo::default().with_balance(Word::from(3));
-        let mut accumulator = BlockStateAccumulator::new();
-
-        let wipe_and_restore = changes(
-            address,
-            Some(original.clone()),
-            Some(original),
-            true,
-            slot(key, Word::ZERO, Word::from(5)),
-        );
-        wipe_and_restore.visit(&mut accumulator).expect("block accumulator is infallible");
-
-        assert!(accumulator.accounts_sorted().is_empty());
-        assert_eq!(accumulator.storage_wipes_sorted(), [address]);
-
-        let storage = accumulator.storage_sorted();
-        assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.word(), key);
-        assert_eq!(storage[0].1.current, Word::from(5));
-    }
-
-    #[test]
-    fn block_accumulator_deletion_subsumes_storage_writes() {
+    fn block_accumulator_deletion_keeps_storage_writes() {
         let address = Address::repeat_byte(0x56);
         let key = 1;
         let original = AccountInfo::default().with_balance(Word::from(3));
         let mut accumulator = BlockStateAccumulator::new();
 
-        let delete =
-            changes(address, Some(original), None, true, slot(key, Word::from(5), Word::from(7)));
-        delete.visit(&mut accumulator).expect("block accumulator is infallible");
-
-        let accounts = accumulator.accounts_sorted();
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].0, address);
-        assert!(accounts[0].1.current.is_none());
-        assert!(accumulator.storage_wipes_sorted().is_empty());
-        assert!(accumulator.storage_sorted().is_empty());
-    }
-
-    #[test]
-    fn block_accumulator_collapses_storage_wipe_write_wipe() {
-        let address = Address::repeat_byte(0x52);
-        let key = 1;
-        let mut accumulator = BlockStateAccumulator::new();
-
-        let first = changes(address, None, None, true, slot(key, Word::from(5), Word::from(7)));
-        first.visit(&mut accumulator).expect("block accumulator is infallible");
-        changes(address, None, None, true, U256Map::default())
+        changes(address, Some(original), None, slot(key, Word::from(5), Word::from(7)))
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
 
-        assert!(accumulator.accounts_sorted().is_empty());
-        assert_eq!(accumulator.storage_wipes_sorted(), [address]);
-        assert!(accumulator.storage_sorted().is_empty());
+        let accounts = accumulator.accounts_sorted();
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].1.current.is_none());
+        let storage = accumulator.storage_sorted();
+        let storage: Vec<_> = storage.iter().map(|(key, delta)| (key.word(), **delta)).collect();
+        assert_eq!(storage, [(key, Tracked::from_parts(Word::from(5), Word::from(7)))]);
     }
 
     #[test]
@@ -617,10 +463,10 @@ mod tests {
         let key = 1;
         let mut accumulator = BlockStateAccumulator::new();
 
-        changes(address, None, None, false, slot(key, Word::from(3), Word::from(4)))
+        changes(address, None, None, slot(key, Word::from(3), Word::from(4)))
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
-        changes(address, None, None, false, slot(key, Word::from(4), Word::from(3)))
+        changes(address, None, None, slot(key, Word::from(4), Word::from(3)))
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
 
@@ -628,62 +474,32 @@ mod tests {
     }
 
     #[test]
-    fn block_accumulator_isolates_storage_between_accounts() {
-        let [a, b, c, d, e] = [0x61, 0x62, 0x63, 0x64, 0x65].map(Address::repeat_byte);
-        let (k1, k2) = (1, 2);
+    fn block_accumulator_account_changes_leave_storage_alone() {
+        let [a, b, c] = [0x61, 0x62, 0x63].map(Address::repeat_byte);
         let info = AccountInfo::default().with_nonce(1);
         let w = Word::from;
         let mut accumulator = BlockStateAccumulator::new();
 
-        // The same slot keys change in several accounts.
-        for address in [a, b, d] {
-            let mut slots = slot(k1, w(3), w(4));
-            slots.extend(slot(k2, w(5), w(6)));
-            changes(address, None, None, false, slots)
+        for address in [a, b, c] {
+            changes(address, None, None, slot(1, w(3), w(4)))
                 .visit(&mut accumulator)
                 .expect("block accumulator is infallible");
         }
-        // Slot 2 of `c` is written to zero, so only slot 1 survives its creation.
-        let mut slots = slot(k1, w(3), w(4));
-        slots.extend(slot(k2, w(5), Word::ZERO));
-        changes(c, None, None, false, slots)
+        // Deleting `b` and creating `c` change no words.
+        changes(b, Some(info.clone()), None, U256Map::default())
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
-        // All of the slots of `e` are zero after its creation, so it keeps no slot map.
-        changes(e, None, None, false, slot(k1, w(3), Word::ZERO))
-            .visit(&mut accumulator)
-            .expect("block accumulator is infallible");
-        assert_eq!(accumulator.storage_sorted().len(), 9);
-
-        // Deleting `b`, wiping `d`, and creating `c` and `e` change only their own slots.
-        changes(b, Some(info.clone()), None, true, U256Map::default())
-            .visit(&mut accumulator)
-            .expect("block accumulator is infallible");
-        changes(d, Some(info.clone()), Some(info.clone()), true, U256Map::default())
-            .visit(&mut accumulator)
-            .expect("block accumulator is infallible");
-        for address in [c, e] {
-            changes(address, None, Some(info.clone()), false, U256Map::default())
-                .visit(&mut accumulator)
-                .expect("block accumulator is infallible");
-        }
-        // Slot 1 of `a` is overwritten.
-        changes(a, None, None, false, slot(k1, w(4), w(9)))
+        changes(c, None, Some(info), U256Map::default())
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
 
-        assert_eq!(accumulator.storage_wipes_sorted(), [d]);
         let storage = accumulator.storage_sorted();
         let storage: Vec<_> =
             storage.iter().map(|(key, delta)| (key.account(), key.word(), **delta)).collect();
-        assert_eq!(
-            storage,
-            [
-                (account_key(&a), k1, Tracked::from_parts(w(3), w(9))),
-                (account_key(&a), k2, Tracked::from_parts(w(5), w(6))),
-                (account_key(&c), k1, Tracked::from_parts(Word::ZERO, w(4))),
-            ]
-        );
+        let mut expected =
+            [a, b, c].map(|address| (account_key(&address), 1, Tracked::from_parts(w(3), w(4))));
+        expected.sort_unstable_by_key(|entry| entry.0);
+        assert_eq!(storage, expected);
 
         // Replaying the deltas into another accumulator yields the same state.
         let mut merged = BlockStateAccumulator::new();
@@ -700,16 +516,10 @@ mod tests {
         let current = AccountInfo::default().with_balance(Word::from(2));
         let mut accumulator = BlockStateAccumulator::new();
 
-        changes(
-            account_address,
-            Some(original.clone()),
-            Some(current.clone()),
-            false,
-            U256Map::default(),
-        )
-        .visit(&mut accumulator)
-        .expect("block accumulator is infallible");
-        changes(storage_address, None, None, false, slot(key, Word::from(3), Word::from(4)))
+        changes(account_address, Some(original.clone()), Some(current.clone()), U256Map::default())
+            .visit(&mut accumulator)
+            .expect("block accumulator is infallible");
+        changes(storage_address, None, None, slot(key, Word::from(3), Word::from(4)))
             .visit(&mut accumulator)
             .expect("block accumulator is infallible");
 
@@ -718,7 +528,6 @@ mod tests {
         assert_eq!(accounts[0].0, account_address);
         assert_eq!(accounts[0].1.original.as_ref(), Some(&original));
         assert_eq!(accounts[0].1.current.as_ref(), Some(&current));
-        assert!(accumulator.storage_wipes_sorted().is_empty());
 
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);

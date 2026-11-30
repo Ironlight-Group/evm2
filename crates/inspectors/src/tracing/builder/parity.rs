@@ -562,8 +562,7 @@ pub fn populate_state_diff(
             entry.balance = Delta::Removed(original.balance);
             entry.nonce = Delta::Removed(U64::from(original.nonce));
             entry.code = Delta::Removed(load_account_code(db, original)?.unwrap_or_default());
-            // Deletion wipes all storage, which the removed account implies. PendingState
-            // holds only accessed slots, so listing them would produce a partial diff.
+            // Finalization dropped the deleted account's writes, so it has no storage diff.
             continue;
         }
 

@@ -31,27 +31,16 @@ pub type InMemoryDB = CacheDB<EmptyDB>;
 pub struct AccountStorageCache {
     /// Cached persistent slots for this account.
     pub slots: WordIndexMap<Word>,
-    /// Whether missing slots are known to be zero because storage was wiped.
-    pub wiped: bool,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
     pub _non_exhaustive: (),
-}
-
-impl AccountStorageCache {
-    /// Marks all storage for this account as wiped.
-    #[inline]
-    pub fn wipe(&mut self) {
-        self.slots.clear();
-        self.wiped = true;
-    }
 }
 
 /// Cache used by [`CacheDB`].
 ///
 /// Accounts and code are stored separately: accounts carry the code hash, and bytecode is keyed by
 /// that hash in [`Self::contracts`]. Account and storage entries are authoritative for this cache
-/// layer: a cached `None` account or wiped per-account storage cache shadows the wrapped database
-/// instead of falling through to it.
+/// layer: a cached `None` account or a cached slot shadows the wrapped database instead of falling
+/// through to it. Storage carries no status, so a missing slot always falls through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cache {
     /// Accounts keyed by address. `None` means the account is known to be absent/deleted.
@@ -69,20 +58,15 @@ pub struct Cache {
 impl Cache {
     /// Merges another cache into this one, giving incoming entries precedence.
     ///
-    /// Incoming account entries replace existing ones, including `None` entries. An incoming
-    /// storage wipe clears previously cached slots before inserting the incoming slots. Otherwise,
-    /// untouched slots and any existing storage wipe are preserved.
+    /// Incoming account entries replace existing ones, including `None` entries. Incoming slots
+    /// replace existing ones, and untouched slots are preserved.
     #[inline]
     pub fn merge(&mut self, other: Self) {
         self.accounts.extend(other.accounts);
         self.contracts.extend(other.contracts);
         self.block_hashes.extend(other.block_hashes);
-        for (address, storage) in other.storage {
-            let target = self.storage.entry(address).or_default();
-            if storage.wiped {
-                target.wipe();
-            }
-            target.slots.extend(storage.slots);
+        for (account, storage) in other.storage {
+            self.storage.entry(account).or_default().slots.extend(storage.slots);
         }
     }
 }
@@ -165,17 +149,9 @@ impl<ExtDB> CacheDB<ExtDB> {
         self.bal_context.commit(TxStateChanges::new(accounts));
 
         for (&address, entry) in accounts {
-            let overlay = &entry.storage;
-            // Like revm's in-block cache, later transactions read the unchanged slots of a created
-            // account as zero, without a storage wipe reaching the state stream.
-            let wiped = overlay.wiped || entry.discards_storage();
-            let mut changed_slots = overlay.changed_slots().peekable();
-            if wiped || changed_slots.peek().is_some() {
-                let storage = self.cache.storage.entry(account_key(&address)).or_default();
-                if wiped {
-                    storage.wipe();
-                }
-                storage.slots.extend(
+            let mut changed_slots = entry.storage.changed_slots().peekable();
+            if changed_slots.peek().is_some() {
+                self.cache.storage.entry(account_key(&address)).or_default().slots.extend(
                     changed_slots.map(|(key, slot)| (loaded_word_index(key), slot.current)),
                 );
             }
@@ -190,7 +166,6 @@ impl<ExtDB> CacheDB<ExtDB> {
                 Some(account) => self.insert_account_info(&address, account.clone_no_code()),
                 None => {
                     self.cache.accounts.insert(address, None);
-                    self.cache.storage.entry(account_key(&address)).or_default().wipe();
                 }
             }
         }
@@ -241,12 +216,8 @@ impl<ExtDB> CacheDB<ExtDB> {
 
     /// Drops all cached storage for `address` and returns it.
     ///
-    /// This discards both read-cached slots and accepted (committed) writes, along with any
-    /// storage wipe marker, so later reads of the address fall through to the backing database.
-    /// Cached account info is kept.
-    ///
-    /// Reads then fall through to the backing database, including for slots that a storage wipe
-    /// had zeroed and slots of an account cached as absent.
+    /// This discards both read-cached slots and accepted (committed) writes, so later reads of the
+    /// address fall through to the backing database. Cached account info is kept.
     #[inline]
     pub fn remove_account_storage(&mut self, address: &Address) -> Option<AccountStorageCache> {
         self.cache.storage.remove(&account_key(address))
@@ -257,27 +228,11 @@ impl<ExtDB> CacheDB<ExtDB> {
     pub fn insert_block_hash(&mut self, number: &Word, hash: &B256) {
         self.cache.block_hashes.insert(*number, *hash);
     }
-
-    /// Checks that the attached read BAL, if any, covers storage slot `key`.
-    ///
-    /// Used by reads that know the slot's value without consulting storage, such as a slot of an
-    /// account created in the transaction, so they keep the coverage check of
-    /// [`DynDatabase::get_storage`].
-    #[inline]
-    pub(crate) fn check_bal_storage(&self, address: &Address, key: &Word) -> DbResult<()> {
-        match self.bal_context.bal_storage(address, key) {
-            Ok(_) => Ok(()),
-            Err(err) => Err(DatabaseError::new(err, false)),
-        }
-    }
 }
 
 /// Applies streamed changes to the cache and forwards every callback to [`BalContext`]'s own sink
 /// impl, so a visited source folds into the BAL builder exactly like [`CacheDB::commit_pending`]
 /// when construction is enabled.
-///
-/// Unlike [`CacheDB::commit_pending`], this keeps the old storage of a created account, as revm's
-/// bundle does: only a storage wipe or an account deletion drops cached slots.
 impl<ExtDB> StateChangeSink for CacheDB<ExtDB> {
     type Error = Infallible;
 
@@ -289,21 +244,14 @@ impl<ExtDB> StateChangeSink for CacheDB<ExtDB> {
     }
 
     #[inline]
-    fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
-        self.bal_context.storage_wipe(address)?;
-        self.cache.storage.entry(account_key(&address)).or_default().wipe();
-        Ok(())
-    }
-
-    #[inline]
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
         self.bal_context.storage(change)?;
-        let storage = self.cache.storage.entry(change.account).or_default();
-        if storage.wiped && change.current.is_zero() {
-            storage.slots.remove(&change.word);
-        } else {
-            storage.slots.insert(change.word, change.current);
-        }
+        self.cache
+            .storage
+            .entry(change.account)
+            .or_default()
+            .slots
+            .insert(change.word, change.current);
         Ok(())
     }
 
@@ -314,7 +262,6 @@ impl<ExtDB> StateChangeSink for CacheDB<ExtDB> {
             Some(info) => self.insert_account_info(&change.address, info.clone()),
             None => {
                 self.cache.accounts.insert(change.address, None);
-                self.cache.storage.entry(account_key(&change.address)).or_default().wipe();
             }
         }
         Ok(())
@@ -395,7 +342,6 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
         let storage = self.cache.storage.entry(*account).or_default();
         match storage.slots.entry(*word) {
             Entry::Occupied(slot) => Ok(*slot.get()),
-            Entry::Vacant(_) if storage.wiped => Ok(Word::ZERO),
             Entry::Vacant(slot) => Ok(*slot.insert(self.db.get_storage(account, word)?)),
         }
     }
@@ -473,39 +419,27 @@ mod tests {
     }
 
     #[test]
-    fn merge_storage_preserves_wipe_semantics() {
+    fn merge_storage_keeps_untouched_slots() {
         let address = Address::repeat_byte(1);
-        for existing_wiped in [false, true] {
-            for incoming_wiped in [false, true] {
-                let mut db = CacheDB::new(crate::evm::Db::new(CountingDB {
-                    account: Some(AccountInfo::empty()),
-                    storage: Word::from(99),
-                    ..Default::default()
-                }));
-                let existing = db.cache.storage.entry(account_key(&address)).or_default();
-                existing.wiped = existing_wiped;
-                existing.slots.insert(0, Word::from(10));
-                existing.slots.insert(1, Word::from(20));
+        let mut db = CacheDB::new(crate::evm::Db::new(CountingDB {
+            account: Some(AccountInfo::empty()),
+            storage: Word::from(99),
+            ..Default::default()
+        }));
+        let existing = db.cache.storage.entry(account_key(&address)).or_default();
+        existing.slots.insert(0, Word::from(10));
+        existing.slots.insert(1, Word::from(20));
 
-                let mut incoming = Cache::default();
-                let storage = incoming.storage.entry(account_key(&address)).or_default();
-                storage.wiped = incoming_wiped;
-                storage.slots.insert(1, Word::from(30));
-                storage.slots.insert(2, Word::from(40));
-                db.cache.merge(incoming);
+        let mut incoming = Cache::default();
+        let storage = incoming.storage.entry(account_key(&address)).or_default();
+        storage.slots.insert(1, Word::from(30));
+        storage.slots.insert(2, Word::from(40));
+        db.cache.merge(incoming);
 
-                assert_eq!(
-                    read(&mut db, &address, 0).unwrap(),
-                    if incoming_wiped { Word::ZERO } else { Word::from(10) }
-                );
-                assert_eq!(read(&mut db, &address, 1).unwrap(), Word::from(30));
-                assert_eq!(read(&mut db, &address, 2).unwrap(), Word::from(40));
-                assert_eq!(
-                    read(&mut db, &address, 3).unwrap(),
-                    if existing_wiped || incoming_wiped { Word::ZERO } else { Word::from(99) }
-                );
-            }
-        }
+        assert_eq!(read(&mut db, &address, 0).unwrap(), Word::from(10));
+        assert_eq!(read(&mut db, &address, 1).unwrap(), Word::from(30));
+        assert_eq!(read(&mut db, &address, 2).unwrap(), Word::from(40));
+        assert_eq!(read(&mut db, &address, 3).unwrap(), Word::from(99));
     }
 
     #[test]
@@ -536,7 +470,6 @@ mod tests {
         assert_eq!(cache.contracts[&hash], code);
         assert_eq!(cache.block_hashes[&Word::ONE], hash);
         assert_eq!(cache.storage[&account_key(&added)].slots[&0], Word::ONE);
-        assert!(!cache.storage[&account_key(&added)].wiped);
     }
 
     #[derive(Debug, Default)]
@@ -688,33 +621,26 @@ mod tests {
         assert_eq!(cache.db.inner().storage_loads, 1);
         assert_eq!(read(&mut cache, &other, key).unwrap(), committed);
         assert!(cache.remove_account_storage(&Address::with_last_byte(9)).is_none());
-
-        // A wiped account reads from the backing database once its wipe marker is removed.
-        cache.cache.storage.entry(account_key(&other)).or_default().wipe();
-        assert_eq!(read(&mut cache, &other, key).unwrap(), Word::ZERO);
-        cache.remove_account_storage(&other);
-        assert_eq!(read(&mut cache, &other, key).unwrap(), backing);
     }
 
     #[test]
-    fn deleted_account_wipes_cached_storage() {
+    fn deleted_account_keeps_cached_storage() {
         let address = Address::with_last_byte(1);
-        let key = 2;
+        let (written, unwritten) = (2, 3);
         let original = AccountInfo::default();
         let mut cache = CacheDB::default();
         cache.insert_account_info(&address, original.clone());
-        cache.insert_account_storage(&address, &Word::from(key), &Word::from(3));
+        cache.insert_account_storage(&address, &Word::from(written), &Word::from(3));
+        cache.insert_account_storage(&address, &Word::from(unwritten), &Word::from(5));
 
         let mut pending = PendingState::default();
         pending.insert_account(address, Some(original), None);
-        pending.insert_storage(address, Word::from(key), Word::from(3), Word::from(4));
+        pending.insert_storage(address, Word::from(written), Word::from(3), Word::from(4));
         cache.commit_pending(&pending);
 
         assert!(cache.get_account(&address).unwrap().is_none());
-        assert_eq!(read(&mut cache, &address, key).unwrap(), Word::ZERO);
-        let storage = &cache.cache.storage[&account_key(&address)];
-        assert!(storage.wiped);
-        assert!(storage.slots.is_empty());
+        assert_eq!(read(&mut cache, &address, written).unwrap(), Word::from(4));
+        assert_eq!(read(&mut cache, &address, unwritten).unwrap(), Word::from(5));
     }
 
     #[test]

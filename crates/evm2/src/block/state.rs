@@ -18,9 +18,8 @@ use alloy_primitives::{
 /// One block's account and storage transitions, finalized into a [`BundleState`] with their
 /// reverts.
 ///
-/// Storage carries no status: a storage wipe or an account's creation or deletion changes no
-/// word here, so only the words a transaction writes change. Storage changes never add an
-/// account transition.
+/// Storage carries no status: an account's creation or deletion changes no word here, so only
+/// the words a transaction writes change. Storage changes never add an account transition.
 #[derive(Clone, Debug, Default)]
 pub struct BlockState {
     transitions: AddressMap<TransitionAccount>,
@@ -72,7 +71,6 @@ impl BlockState {
         }
         let address = changes.address;
         let created = changes.created;
-        let wiped = changes.storage.wiped;
         let info_changed = changes.is_info_changed();
         let original = changes.original.map(AccountInfo::clone_no_code);
         let current = changes.current.map(AccountInfo::clone_no_code);
@@ -91,7 +89,7 @@ impl BlockState {
             self.commit_account(address, original.clone(), current.clone(), created);
         }
         self.commit_storage(account_key(&address), storage.iter().copied());
-        update.accounts.push(AccountUpdate { address, original, current, created, wiped, storage });
+        update.accounts.push(AccountUpdate { address, original, current, created, storage });
     }
 
     fn commit_account(
@@ -288,8 +286,6 @@ pub struct AccountUpdate {
     pub current: Option<AccountInfo>,
     /// Whether the account was created during the transaction.
     pub created: bool,
-    /// Whether the account's prior storage was wiped.
-    pub wiped: bool,
     /// Storage slots whose value changed.
     pub storage: Vec<(WordIndex, StorageSlot)>,
 }
@@ -352,8 +348,8 @@ mod tests {
     use alloy_primitives::U256;
 
     /// Builds a storage overlay from `(key, original, current)` slots.
-    fn overlay(wiped: bool, slots: &[(U256, U256, U256)]) -> StorageOverlay {
-        let mut storage = StorageOverlay { wiped, ..Default::default() };
+    fn overlay(slots: &[(U256, U256, U256)]) -> StorageOverlay {
+        let mut storage = StorageOverlay::default();
         for &(key, original, current) in slots {
             storage.slots.insert(key, storage_slot(original, current));
         }
@@ -407,8 +403,8 @@ mod tests {
         let info = AccountInfo::default().with_nonce(1).with_code(code.clone());
         let mut converted = BlockState::new();
         let mut native = BlockState::new();
-        // Storage-only writes, restoration, deletion, recreation, a surviving storage wipe,
-        // and another deletion exercise both occupied and vacant transition entries.
+        // Storage-only writes, restoration, deletion, recreation, a survivor, and another
+        // deletion exercise both occupied and vacant transition entries.
         for step in 0..7 {
             let slots: &[_] = if step < 2 || step == 3 || step == 4 {
                 let (original, current) = if step == 1 { (8, 7) } else { (7, 8) };
@@ -416,7 +412,7 @@ mod tests {
             } else {
                 &[]
             };
-            let storage = overlay(step >= 2, slots);
+            let storage = overlay(slots);
             let changes = if step < 2 {
                 AccountChanges {
                     address,
@@ -471,30 +467,10 @@ mod tests {
     }
 
     #[test]
-    fn stream_commit_drops_storage_wipe() {
-        let address = Address::with_last_byte(1);
-        let info = AccountInfo { nonce: 1, ..Default::default() };
-        let mut changes = TransactionChanges::default();
-        changes.storage_wipe(address).unwrap();
-        changes
-            .storage(StorageChange {
-                account: account_key(&address),
-                word: 3,
-                original: U256::from(5),
-                current: U256::from(5),
-            })
-            .unwrap();
-        changes.account_read(address, Some(&info)).unwrap();
-        let mut block = BlockState::new();
-        block.commit(&changes);
-        assert!(block.into_bundle().is_empty());
-    }
-
-    #[test]
-    fn storage_wipe_of_created_account_reaches_no_changeset() {
+    fn created_and_destroyed_account_reaches_no_storage_changeset() {
         let address = Address::with_last_byte(1);
         let info = AccountInfo { balance: U256::ONE, ..Default::default() };
-        let storage = overlay(true, &[]);
+        let storage = overlay(&[]);
         let mut block = BlockState::new();
         block.commit_account_changes(
             AccountChanges {
@@ -514,64 +490,6 @@ mod tests {
         let changeset = bundle.to_plain_state(OriginalValuesKnown::Yes);
         assert_eq!(changeset.accounts, [(address, Some(info))]);
         assert!(changeset.storage.is_empty());
-    }
-
-    #[test]
-    fn slot_returning_to_original_is_dropped_despite_wipe() {
-        let address = Address::with_last_byte(1);
-        let info = AccountInfo { nonce: 1, ..Default::default() };
-        let mut block = BlockState::new();
-        for (wiped, slot) in [
-            (true, (U256::from(3), U256::from(5), U256::from(6))),
-            (false, (U256::from(3), U256::from(6), U256::from(5))),
-        ] {
-            let storage = overlay(wiped, &[slot]);
-            block.commit_account_changes(
-                AccountChanges {
-                    address,
-                    original: Some(&info),
-                    current: Some(&info),
-                    created: false,
-                    selfdestructed: false,
-                    touched: false,
-                    code: None,
-                    storage: &storage,
-                },
-                None,
-            );
-        }
-        assert!(block.into_bundle().is_empty());
-    }
-
-    #[test]
-    fn storage_wipe_keeps_earlier_words() {
-        let address = Address::with_last_byte(1);
-        let info = AccountInfo { nonce: 1, ..Default::default() };
-        let mut block = BlockState::new();
-        for (wiped, slots) in [
-            (false, &[(U256::from(3), U256::ZERO, U256::ONE)][..]),
-            (true, &[(U256::from(4), U256::ZERO, U256::from(2))][..]),
-        ] {
-            let storage = overlay(wiped, slots);
-            block.commit_account_changes(
-                AccountChanges {
-                    address,
-                    original: Some(&info),
-                    current: Some(&info),
-                    created: false,
-                    selfdestructed: false,
-                    touched: false,
-                    code: None,
-                    storage: &storage,
-                },
-                None,
-            );
-        }
-        let bundle = block.into_bundle();
-        assert_eq!(bundle.account(&address), None);
-        assert_eq!(bundle.storage(&account_key(&address), &3), Some(U256::ONE));
-        assert_eq!(bundle.storage(&account_key(&address), &4), Some(U256::from(2)));
-        assert_eq!(bundle.storage(&account_key(&address), &5), None);
     }
 
     /// Commits the finalized transaction into `block` and `accumulator`, then into the accepted
@@ -763,7 +681,6 @@ mod tests {
             .unwrap();
         block.commit(&destroyed);
         let mut created = TransactionChanges::default();
-        created.storage_wipe(address).unwrap();
         created
             .storage(StorageChange {
                 account: account_key(&address),

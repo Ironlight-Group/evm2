@@ -209,26 +209,13 @@ impl StateInner<'_> {
         }
     }
 
-    /// Reads a slot absent from the overlay.
-    ///
-    /// A slot of a wiped account, or of an account whose creation discarded its old storage, reads
-    /// zero without a database read, though a strict BAL must still cover it.
+    /// Reads a slot absent from the overlay from the database, by its account's id.
     #[inline]
-    fn read_unloaded_slot(
-        &mut self,
-        address: &Address,
-        key: &Word,
-        reads_zero: bool,
-    ) -> DbResult<Word> {
+    fn read_unloaded_slot(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
         // Every slot enters the overlay through here, so the overlay holds no slot past the last
         // storage word.
         let word = word_index(key).map_err(|err| DatabaseError::new(err, false))?;
-        if reads_zero {
-            self.database.check_bal_storage(address, key)?;
-            Ok(Word::ZERO)
-        } else {
-            self.database.get_storage(&account_key(address), &word)
-        }
+        self.database.get_storage(&account_key(address), &word)
     }
 }
 
@@ -489,22 +476,6 @@ impl<'a> State<'a> {
         self.inner.database.get_storage(&account_key(address), &word)
     }
 
-    /// Rereads a loaded storage slot as a first load would, making the value read both its
-    /// transaction-boundary original and its current value. Does nothing for an unloaded slot.
-    ///
-    /// A rollback never evicts a loaded slot, so a slot first loaded while its account's creation
-    /// discarded the old storage keeps the zero it read, as its original and current value, after
-    /// the creation is rolled back. An embedder that rolls back such a creation can reload the
-    /// slot to read its backing value again, with the original that `SSTORE` gas and refunds
-    /// depend on. Like a load, this records no revert entry and keeps the slot's warmth.
-    pub fn reload_storage_slot(&mut self, address: &Address, key: &Word) -> DbResult<()> {
-        let Some(account) = self.accounts.get_mut(address) else { return Ok(()) };
-        let reads_zero = account.storage.wiped || account.discards_storage();
-        let Some(slot) = account.storage.slots.get_mut(key) else { return Ok(()) };
-        slot.value = Tracked::new(self.inner.read_unloaded_slot(address, key, reads_zero)?);
-        Ok(())
-    }
-
     /// Takes logs emitted by the current in-flight transaction.
     #[inline]
     pub(crate) fn take_logs(&mut self) -> Vec<Log> {
@@ -682,8 +653,7 @@ impl<'a> State<'a> {
         if account.storage.slots.capacity() == 0 {
             account.storage.slots = storage_pool.take();
         }
-        let discards_storage = account.discards_storage();
-        Ok(StorageHandle::new(address, &mut account.storage, discards_storage, inner))
+        Ok(StorageHandle::new(address, &mut account.storage, inner))
     }
 
     /// Loads a single persistent storage slot and returns a journaled mutation handle.
@@ -715,18 +685,15 @@ impl<'a> State<'a> {
     /// This is the storage-side mirror of [`Self::account_info_untracked`]: a non-loading peek that
     /// returns the overlay slot value when one has been loaded or written this transaction,
     /// otherwise it reads the backing database directly without caching the result in the overlay.
-    /// A slot of a wiped account, or of one whose creation discarded its old storage, that has not
-    /// been loaded or written reads as zero, though an attached strict BAL must still cover it. Use
-    /// [`Self::storage`] when the slot should be loaded and preserved.
+    /// Use [`Self::storage`] when the slot should be loaded and preserved.
     #[inline(never)]
     pub fn storage_slot_untracked(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        let account = self.accounts.get(address);
-        if let Some(slot) = account.and_then(|account| account.storage.slots.get(key)) {
+        if let Some(slot) =
+            self.accounts.get(address).and_then(|account| account.storage.slots.get(key))
+        {
             return Ok(slot.value.current);
         }
-        let reads_zero =
-            account.is_some_and(|account| account.storage.wiped || account.discards_storage());
-        self.inner.read_unloaded_slot(address, key, reads_zero)
+        self.inner.read_unloaded_slot(address, key)
     }
 
     /// Returns an account's bytecode from the overlay or the backing database.
@@ -830,7 +797,7 @@ impl<'a> State<'a> {
             #[cfg(feature = "account-ext")]
             extension,
         };
-        target.mark_created_discarding_storage();
+        target.mark_created();
         target.touch();
         Ok(Ok(()))
     }
@@ -939,7 +906,7 @@ impl<'a> State<'a> {
             // Finalization runs after the last revertible scope, so this is not journaled: the
             // entry would never be replayed before `clear_transaction_state` clears it.
             entry.present = Some(AccountInfo::default());
-            entry.mark_created_discarding_storage();
+            entry.mark_created();
         }
         Ok(())
     }
@@ -954,7 +921,7 @@ impl<'a> State<'a> {
     /// This mutates the in-memory post-transaction state before it is streamed to a
     /// [`StateChangeSink`] or detached as a [`PendingState`]. Runtime records
     /// transaction substate such as touches and selfdestructs, while finalization
-    /// turns that substate into account deletions, storage wipes, balance-only
+    /// turns that substate into account deletions, dropped storage writes, balance-only
     /// selfdestruct resets (EIP-8246), or pre-EIP-161 empty-account materialization.
     pub(crate) fn finalize_transaction(&mut self, version: &Version) -> DbResult<()> {
         // Finalization neither touches nor destroys accounts, so one pass over the overlay selects
@@ -979,29 +946,22 @@ impl<'a> State<'a> {
         for address in &destroyed {
             // EIP-8246: a self-destructed account that still holds balance is preserved as a
             // balance-only account instead of being burned. One with no balance is removed. The
-            // handle is scoped so its `AccountChange` flushes on drop before the storage wipe.
-            let survives = {
+            // handle is scoped so its `AccountChange` flushes on drop before the writes are
+            // dropped.
+            {
                 let mut account = self.account(address)?;
-                let survives = eip8246 && !account.balance().is_zero();
-                if survives {
+                if eip8246 && !account.balance().is_zero() {
                     account.reset_selfdestructed_for_finalization();
                 } else {
                     account.delete_for_finalization();
                 }
-                survives
-            };
-            // A created survivor that discarded its old storage keeps it unloaded, and later
-            // transactions read it as zero. One that did not discard has no such reads, so its
-            // storage is wiped.
-            let zero_loaded_only = survives && self.accounts[address].discards_storage();
-            let mut storage = self.storage(address)?;
-            if zero_loaded_only { storage.zero_loaded() } else { storage.wipe() }
+            }
+            self.storage(address)?.discard_writes();
         }
 
         for address in &finalize {
             if eip161 {
                 self.account(address)?.delete_for_finalization();
-                self.storage(address)?.wipe();
             } else {
                 self.materialize_empty_account_for_finalization(address)?;
             }
@@ -1121,47 +1081,36 @@ mod tests {
     }
 
     #[test]
-    fn created_account_reads_old_storage_as_zero() {
+    fn created_account_reads_persisted_words() {
         let caller = Address::with_last_byte(1);
         let address = Address::with_last_byte(2);
-        let (loaded, unloaded, fresh) = (Word::ONE, Word::from(2), Word::from(3));
+        let (loaded, unloaded) = (Word::ONE, Word::from(2));
         let features = EvmFeatures::empty();
         let mut db = CacheDB::default();
         db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
         db.insert_account_storage(&address, &loaded, &Word::from(5));
         db.insert_account_storage(&address, &unloaded, &Word::from(6));
-        db.insert_account_storage(&address, &fresh, &Word::from(7));
         let mut state = State::new(db);
         assert_eq!(state.storage_slot(&address, loaded).unwrap().current(), Word::from(5));
 
         let checkpoint = state.checkpoint();
         state.create_account(&caller, &address, &Word::ZERO, features).unwrap().unwrap();
-        // A slot loaded before the creation keeps its value.
         assert_eq!(state.storage_slot(&address, loaded).unwrap().current(), Word::from(5));
-        assert_eq!(state.storage_slot(&address, unloaded).unwrap().current(), Word::ZERO);
-        assert_eq!(state.storage_slot(&address, unloaded).unwrap().original(), Word::ZERO);
-        assert_eq!(state.storage_slot_untracked(&address, &unloaded).unwrap(), Word::ZERO);
-        assert_eq!(state.get_storage(&address, &unloaded), Some(Word::ZERO));
-        state.storage_slot(&address, unloaded).unwrap().write(Word::from(9));
+        assert_eq!(state.storage_slot_untracked(&address, &unloaded).unwrap(), Word::from(6));
+        let mut slot = state.storage_slot(&address, unloaded).unwrap();
+        assert_eq!((slot.original(), slot.current()), (Word::from(6), Word::from(6)));
+        slot.write(Word::from(9));
 
         state.rollback(checkpoint, features);
-        // Rolling back the creation keeps the zero it loaded.
         assert_eq!(state.storage_slot(&address, loaded).unwrap().current(), Word::from(5));
-        assert_eq!(state.storage_slot(&address, unloaded).unwrap().current(), Word::ZERO);
-        let checkpoint = state.checkpoint();
-        state.create_account(&caller, &address, &Word::ZERO, features).unwrap().unwrap();
-        assert_eq!(state.storage_slot(&address, fresh).unwrap().current(), Word::ZERO);
-        assert_eq!(state.storage_slot(&address, unloaded).unwrap().current(), Word::ZERO);
-        state.rollback(checkpoint, features);
+        assert_eq!(state.storage_slot(&address, unloaded).unwrap().current(), Word::from(6));
         assert!(!state.take_pending_state().is_changed());
     }
 
     #[test]
     fn marked_created_account_reads_and_commits_its_baseline() {
-        let caller = Address::with_last_byte(1);
         let address = Address::with_last_byte(2);
         let (written, unwritten) = (Word::ONE, Word::from(2));
-        let features = EvmFeatures::empty();
         let mut db = CacheDB::default();
         db.insert_account_info(&address, AccountInfo::default().with_nonce(1));
         db.insert_account_storage(&address, &written, &Word::from(5));
@@ -1182,17 +1131,6 @@ mod tests {
         state.commit_transaction();
         assert_eq!(state.storage_slot(&address, written).unwrap().current(), Word::from(9));
         assert_eq!(state.storage_slot(&address, unwritten).unwrap().current(), Word::from(6));
-
-        // Marking an account created in the overlay does not undo its discarded storage.
-        let other = Address::with_last_byte(3);
-        state
-            .overlay_db_mut()
-            .insert_account_info(&other, AccountInfo::default().with_balance(Word::ONE));
-        state.overlay_db_mut().insert_account_storage(&other, &unwritten, &Word::from(6));
-        state.create_account(&caller, &other, &Word::ZERO, features).unwrap().unwrap();
-        state.account(&other).unwrap().mark_created();
-        assert_eq!(state.storage_slot_untracked(&other, &unwritten).unwrap(), Word::ZERO);
-        assert_eq!(state.storage_slot(&other, unwritten).unwrap().current(), Word::ZERO);
     }
 
     #[test]
@@ -1211,12 +1149,11 @@ mod tests {
 
         let pending = state.take_pending_state();
         let storage = &pending.accounts[&address].storage;
-        assert!(!storage.wiped);
         assert_eq!(storage.changed_slots().map(|(key, _)| *key).collect::<Vec<_>>(), [written]);
     }
 
     #[test]
-    fn eip8246_created_survivor_keeps_old_storage() {
+    fn eip8246_created_survivor_keeps_persisted_words_and_drops_writes() {
         let caller = Address::with_last_byte(1);
         let address = Address::with_last_byte(2);
         let (written, old) = (Word::ONE, Word::from(2));
@@ -1231,106 +1168,10 @@ mod tests {
         state.account(&address).unwrap().mark_destructed();
         state.finalize_transaction_(version);
 
-        let storage = &state.accounts[&address].storage;
-        assert!(!storage.wiped);
-        assert_eq!(storage.changed_slots().count(), 0);
+        assert!(!state.accounts[&address].storage.is_changed());
         state.commit_transaction();
-        for key in [written, old] {
-            assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        }
-    }
-
-    #[test]
-    fn eip8246_marked_created_survivor_wipes_storage() {
-        let address = Address::with_last_byte(2);
-        let (written, earlier) = (Word::ONE, Word::from(2));
-        let version = Version::base(crate::SpecId::AMSTERDAM);
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        // A slot the account's creation wrote before the transaction was suspended.
-        db.insert_account_storage(&address, &earlier, &Word::from(6));
-        let mut state = State::new(db);
-
-        state.account(&address).unwrap().mark_created();
-        state.storage_slot(&address, written).unwrap().write(Word::from(9));
-        state.account(&address).unwrap().mark_destructed();
-        state.finalize_transaction_(version);
-
-        assert!(state.accounts[&address].storage.wiped);
-        state.commit_transaction();
-        for key in [written, earlier] {
-            assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        }
-    }
-
-    #[test]
-    fn rollback_of_storage_discard_restores_storage_baseline() {
-        let address = Address::with_last_byte(2);
-        let key = Word::ONE;
-        let features = Version::base(crate::SpecId::CANCUN).features;
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &key, &Word::from(6));
-        let mut state = State::new(db);
-
-        state.account(&address).unwrap().mark_created();
-        let checkpoint = state.checkpoint();
-        state.account(&address).unwrap().mark_created_discarding_storage();
-        assert!(state.accounts[&address].discards_storage());
-        state.rollback(checkpoint, features);
-
-        assert!(state.accounts[&address].is_created());
-        assert!(!state.accounts[&address].discards_storage());
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::from(6));
-    }
-
-    #[test]
-    fn rollback_of_creation_keeps_slots_read_as_zero() {
-        let caller = Address::with_last_byte(1);
-        let address = Address::with_last_byte(2);
-        let (read, written, empty) = (Word::ONE, Word::from(2), Word::from(3));
-        let version = Version::base(crate::SpecId::CANCUN);
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &read, &Word::from(6));
-        db.insert_account_storage(&address, &written, &Word::from(7));
-        let mut state = State::new(db);
-
-        let checkpoint = state.checkpoint();
-        state.create_account(&caller, &address, &Word::ZERO, version.features).unwrap().unwrap();
-        assert_eq!(state.storage_slot(&address, read).unwrap().current(), Word::ZERO);
-        state.storage_slot(&address, written).unwrap().write(Word::from(9));
-        assert_eq!(state.storage_slot(&address, empty).unwrap().current(), Word::ZERO);
-        state.rollback(checkpoint, version.features);
-
-        assert!(!state.accounts[&address].discards_storage());
-        for key in [read, written, empty] {
-            assert_eq!(state.storage_slot_untracked(&address, &key).unwrap(), Word::ZERO);
-            let slot = state.storage_slot(&address, key).unwrap();
-            assert_eq!((slot.original(), slot.current()), (Word::ZERO, Word::ZERO));
-        }
-        assert!(!state.take_pending_state().is_changed());
-    }
-
-    #[test]
-    fn rollback_keeps_slot_read_as_zero_under_the_creation() {
-        let caller = Address::with_last_byte(1);
-        let address = Address::with_last_byte(2);
-        let key = Word::ONE;
-        let features = Version::base(crate::SpecId::CANCUN).features;
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &key, &Word::from(6));
-        let mut state = State::new(db);
-
-        let outer = state.checkpoint();
-        state.create_account(&caller, &address, &Word::ZERO, features).unwrap().unwrap();
-        let inner = state.checkpoint();
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        state.rollback(inner, features);
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        state.rollback(outer, features);
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
+        assert_eq!(state.storage_slot(&address, written).unwrap().current(), Word::ZERO);
+        assert_eq!(state.storage_slot(&address, old).unwrap().current(), Word::from(6));
     }
 
     #[test]
@@ -1351,99 +1192,6 @@ mod tests {
 
         assert_eq!(state.storage_slot(&address, read).unwrap().current(), Word::from(6));
         assert_eq!(state.storage_slot(&address, zero).unwrap().current(), Word::ZERO);
-    }
-
-    #[test]
-    fn finalization_wipe_after_rolled_back_creation_reads_zero() {
-        let caller = Address::with_last_byte(1);
-        let address = Address::with_last_byte(2);
-        let key = Word::ONE;
-        let version = Version::base(crate::SpecId::LONDON);
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &key, &Word::from(6));
-        let mut state = State::new(db);
-
-        let checkpoint = state.checkpoint();
-        state.create_account(&caller, &address, &Word::ZERO, version.features).unwrap().unwrap();
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        state.rollback(checkpoint, version.features);
-
-        state.account(&address).unwrap().mark_destructed();
-        state.finalize_transaction_(version);
-
-        assert_eq!(state.storage_slot_untracked(&address, &key).unwrap(), Word::ZERO);
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-    }
-
-    #[test]
-    fn rollback_of_creation_keeps_slots_loaded_under_it() {
-        let caller = Address::with_last_byte(1);
-        let address = Address::with_last_byte(2);
-        let (before, under) = (Word::ONE, Word::from(2));
-        let features = Version::base(crate::SpecId::CANCUN).features;
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        let mut state = State::new(db);
-        assert_eq!(state.storage_slot(&address, before).unwrap().current(), Word::ZERO);
-        // Only a reread can observe these values, and rollback does not reread.
-        for key in [before, under] {
-            state.overlay_db_mut().insert_account_storage(&address, &key, &Word::from(5));
-        }
-
-        let checkpoint = state.checkpoint();
-        state.create_account(&caller, &address, &Word::ZERO, features).unwrap().unwrap();
-        assert_eq!(state.storage_slot(&address, under).unwrap().current(), Word::ZERO);
-        state.rollback(checkpoint, features);
-
-        assert_eq!(state.storage_slot(&address, before).unwrap().current(), Word::ZERO);
-        assert_eq!(state.storage_slot(&address, under).unwrap().current(), Word::ZERO);
-    }
-
-    #[test]
-    fn rollback_keeps_zero_of_slot_written_through_the_creating_handle() {
-        let address = Address::with_last_byte(2);
-        let key = Word::ONE;
-        let features = Version::base(crate::SpecId::CANCUN).features;
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &key, &Word::from(6));
-        let mut state = State::new(db);
-
-        let checkpoint = state.checkpoint();
-        let mut account = state.account(&address).unwrap();
-        account.mark_created_discarding_storage();
-        // The slot write is journaled before the handle flushes its creation entry on drop.
-        account.storage().into_slot(key).unwrap().write(Word::from(9));
-        drop(account);
-        state.rollback(checkpoint, features);
-
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-    }
-
-    #[test]
-    fn later_transactions_read_old_storage_of_created_account_as_zero() {
-        let caller = Address::with_last_byte(1);
-        let address = Address::with_last_byte(2);
-        let (cached, unloaded, written) = (Word::ONE, Word::from(2), Word::from(3));
-        let version = Version::base(crate::SpecId::CANCUN);
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &cached, &Word::from(5));
-        db.insert_account_storage(&address, &unloaded, &Word::from(6));
-        let mut state = State::new(db);
-        assert_eq!(state.storage_slot(&address, cached).unwrap().current(), Word::from(5));
-        state.commit_transaction();
-
-        state.create_account(&caller, &address, &Word::ZERO, version.features).unwrap().unwrap();
-        state.storage_slot(&address, written).unwrap().write(Word::from(9));
-        state.finalize_transaction_(version);
-        state.commit_transaction();
-
-        for (key, value) in [(cached, Word::ZERO), (unloaded, Word::ZERO), (written, Word::from(9))]
-        {
-            assert_eq!(state.storage_slot(&address, key).unwrap().current(), value);
-        }
     }
 
     #[test]
@@ -1650,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn wiped_slot_is_reported_as_a_read_of_its_original_value() {
+    fn discarded_write_is_reported_as_a_read_of_its_original_value() {
         #[derive(Default)]
         struct Reads(Vec<(Word, Word)>);
 
@@ -1678,7 +1426,7 @@ mod tests {
         state.account(&address).unwrap();
         state.storage_slot(&address, read_key).unwrap();
         state.storage_slot(&address, written_key).unwrap().set(Word::from(7));
-        state.storage(&address).unwrap().wipe();
+        state.storage(&address).unwrap().discard_writes();
 
         let mut reads = Reads::default();
         state.take_pending_state().visit(&mut reads).unwrap();
@@ -1759,32 +1507,5 @@ mod tests {
         state.rollback(checkpoint, EvmFeatures::empty());
 
         assert_eq!(sorted_loaded_accounts(&state), [(read, vec![Word::ONE])]);
-    }
-
-    #[test]
-    fn reload_storage_slot_rereads_slot_read_as_zero_under_rolled_back_creation() {
-        let caller = Address::with_last_byte(1);
-        let address = Address::with_last_byte(2);
-        let (key, unloaded) = (Word::ONE, Word::from(2));
-        let features = Version::base(crate::SpecId::CANCUN).features;
-        let mut db = CacheDB::default();
-        db.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        db.insert_account_storage(&address, &key, &Word::from(6));
-        let mut state = State::new(db);
-
-        let checkpoint = state.checkpoint();
-        state.create_account(&caller, &address, &Word::ZERO, features).unwrap().unwrap();
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        // Under the creation, a first load reads zero.
-        state.reload_storage_slot(&address, &key).unwrap();
-        assert_eq!(state.storage_slot(&address, key).unwrap().current(), Word::ZERO);
-        state.rollback(checkpoint, features);
-
-        state.reload_storage_slot(&address, &key).unwrap();
-        state.reload_storage_slot(&address, &unloaded).unwrap();
-        let slot = state.storage_slot(&address, key).unwrap();
-        assert_eq!((slot.original(), slot.current()), (Word::from(6), Word::from(6)));
-        assert!(!state.accounts[&address].storage.slots.contains_key(&unloaded));
-        assert!(!state.take_pending_state().is_changed());
     }
 }

@@ -55,7 +55,7 @@ pub struct AccountChanges<'a> {
     pub touched: bool,
     /// The account's new bytecode keyed by code hash, when its code changed to non-empty code.
     pub code: Option<(B256, &'a Bytecode)>,
-    /// The account's loaded storage slots and wipe marker.
+    /// The account's loaded storage slots.
     pub storage: &'a StorageOverlay,
 }
 
@@ -73,20 +73,16 @@ impl<'a> AccountChanges<'a> {
         self.is_info_changed() || self.storage.is_changed()
     }
 
-    /// Emits these changes to `sink`: new bytecode, then the storage wipe, changed slots and slot
-    /// reads, then the metadata as a change or a read.
+    /// Emits these changes to `sink`: new bytecode, then changed slots and slot reads, then the
+    /// metadata as a change or a read.
     pub fn visit<S: StateChangeSink>(&self, sink: &mut S) -> Result<(), S::Error> {
         if let Some((code_hash, code)) = self.code {
             sink.bytecode(code_hash, code)?;
         }
         let address = self.address;
-        let storage = self.storage;
-        if storage.wiped {
-            sink.storage_wipe(address)?;
-        }
-        for (&key, slot) in &storage.slots {
+        for (&key, slot) in &self.storage.slots {
             let value = &slot.value;
-            if slot.is_changed(storage.wiped) {
+            if value.is_changed() {
                 sink.storage(StorageChange {
                     account: account_key(&address),
                     word: loaded_word_index(&key),
@@ -142,15 +138,6 @@ pub trait StateChangeSink {
         Ok(())
     }
 
-    /// Observes a storage wipe marker for an account.
-    ///
-    /// Sources emit this before any storage slot changes for the same account so sinks can apply
-    /// the wipe once, then apply subsequent slot writes.
-    #[inline]
-    fn storage_wipe(&mut self, _address: Address) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
     /// Observes a storage slot change.
     #[inline]
     fn storage(&mut self, _change: StorageChange) -> Result<(), Self::Error> {
@@ -172,8 +159,7 @@ pub trait StateChangeSink {
 
     /// Observes a storage slot the transaction loaded but left unchanged.
     ///
-    /// `value` is the slot's value at the start of the transaction. After a storage wipe the
-    /// slot's value after the transaction is zero.
+    /// `value` is the slot's value at the start of the transaction, and after it.
     ///
     /// Only transaction-level sources report reads; sinks that persist changes can ignore them.
     #[inline]
@@ -237,12 +223,6 @@ where
     fn account(&mut self, change: AccountChangeRef<'_>) -> Result<(), Self::Error> {
         self.a.account(change)?;
         self.b.account(change)
-    }
-
-    #[inline]
-    fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
-        self.a.storage_wipe(address)?;
-        self.b.storage_wipe(address)
     }
 
     #[inline]

@@ -86,8 +86,8 @@ impl Bal {
     /// enabled: loaded-but-unchanged accounts and storage slots are recorded as reads, changed
     /// ones as writes at `bal_index`. Apply pending states in transaction order, since writes
     /// must be appended with ascending indices. Commit each transaction once, at its own index: a
-    /// wiped slot is recorded as a read, which does not retract a write an earlier commit made at
-    /// the same index.
+    /// destroyed account's dropped write is recorded as a read, which does not retract a write an
+    /// earlier commit made at the same index.
     ///
     /// A selfdestructed account needs no special-casing: transaction finalization already resolved
     /// its present info to the EIP-8246 balance-only remnant or to a removed account, and its
@@ -101,9 +101,8 @@ impl Bal {
 ///
 /// Changed accounts and storage slots are recorded as writes, loaded-but-unchanged ones -- the
 /// read callbacks -- as reads. An absent account side is the non-existent (default) account, so an
-/// account removed by the transaction records zeroed writes. The bytecode and storage-wipe
-/// callbacks need no BAL action: code changes surface through [`StateChangeSink::account`], and a
-/// wiped account's storage surfaces through the storage callbacks.
+/// account removed by the transaction records zeroed writes. The bytecode callback needs no BAL
+/// action: code changes surface through [`StateChangeSink::account`].
 #[derive(Debug)]
 pub(super) struct BalWriter<'a> {
     bal: &'a mut Bal,
@@ -510,12 +509,11 @@ mod tests {
         let address = Address::with_last_byte(1);
 
         // Transaction finalization already resolved the selfdestructed account: removed
-        // (`present: None`), storage overlay wiped with the prior writes turned into
-        // loaded-but-unchanged slots surfacing as reads. The BAL derives from that overlay
-        // without special-casing.
+        // (`present: None`), its writes dropped into loaded-but-unchanged slots surfacing as
+        // reads. The BAL derives from that overlay without special-casing.
         let account =
             Account::new(Some(AccountInfo::default().with_balance(U256::from(100))), None);
-        let mut overlay = StorageOverlay { wiped: true, ..Default::default() };
+        let mut overlay = StorageOverlay::default();
         overlay.slots.insert(U256::from(5), storage_slot(U256::from(42), U256::from(42)));
         let account = Account { storage: overlay, flags: AccountFlags::DESTROYED, ..account };
         let pending = PendingState { accounts: AddressMap::from_iter([(address, account)]) };

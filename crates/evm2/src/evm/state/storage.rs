@@ -11,9 +11,6 @@ use derive_where::derive_where;
 /// Persistent storage overlay for one account.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StorageOverlay {
-    /// Whether consumers must delete all pre-existing storage for the account
-    /// before applying individual slot changes.
-    pub wiped: bool,
     /// Loaded storage slots. A slot is present here only once it has been loaded or written, so
     /// its value is always meaningful; EIP-2929 warmth is tracked per slot in
     /// [`StorageSlot::is_warm`].
@@ -23,22 +20,19 @@ pub struct StorageOverlay {
 }
 
 impl StorageOverlay {
-    /// Returns the changed storage slots.
-    ///
-    /// A slot is changed when its current value differs from its transaction-boundary original,
-    /// except that a wiped overlay must reinsert every nonzero current value after the wipe.
+    /// Returns the storage slots whose current value differs from their transaction-boundary
+    /// original.
     #[inline]
     pub fn changed_slots(&self) -> impl Iterator<Item = (&Word, &Tracked<Word>)> {
         self.slots
             .iter()
-            .filter_map(|(key, slot)| slot.is_changed(self.wiped).then_some((key, &slot.value)))
+            .filter_map(|(key, slot)| slot.value.is_changed().then_some((key, &slot.value)))
     }
 
-    /// Returns whether the overlay changes the account's storage: it is wiped or has a changed
-    /// slot.
+    /// Returns whether the overlay changes the account's storage.
     #[inline]
     pub fn is_changed(&self) -> bool {
-        self.wiped || self.changed_slots().next().is_some()
+        self.changed_slots().next().is_some()
     }
 }
 
@@ -58,12 +52,6 @@ pub struct StorageSlot {
 }
 
 impl StorageSlot {
-    /// Whether this slot must be emitted as a write, reinserting nonzero values after a wipe.
-    #[inline]
-    pub(super) fn is_changed(&self, wiped: bool) -> bool {
-        if wiped { !self.value.current.is_zero() } else { self.value.is_changed() }
-    }
-
     /// Creates a freshly loaded slot whose original and current values are `value`, with the given
     /// EIP-2929 warmth.
     #[inline]
@@ -87,11 +75,8 @@ impl StorageSlot {
 pub struct StorageHandle<'a, 'db> {
     /// Address of the account whose storage this handle exposes.
     address: &'a Address,
-    /// Transaction overlay entry: the per-account storage slots plus the wipe flag.
+    /// Transaction overlay entry: the per-account storage slots.
     storage: &'a mut StorageOverlay,
-    /// Whether the account's creation discarded its old storage, so its unloaded slots read as
-    /// zero.
-    discards_storage: bool,
     /// Shared inner state: backing database, revert journal, and base warm set.
     #[derive_where(skip)]
     inner: &'a mut StateInner<'db>,
@@ -104,23 +89,15 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
     pub(crate) const fn new(
         address: &'a Address,
         storage: &'a mut StorageOverlay,
-        discards_storage: bool,
         inner: &'a mut StateInner<'db>,
     ) -> Self {
-        Self { address, storage, discards_storage, inner }
+        Self { address, storage, inner }
     }
 
     /// Returns the account address.
     #[inline]
     pub const fn address(&self) -> Address {
         *self.address
-    }
-
-    /// Returns whether the account's storage is marked for a full wipe before individual slot
-    /// changes are applied.
-    #[inline]
-    pub const fn is_wiped(&self) -> bool {
-        self.storage.wiped
     }
 
     /// Returns whether the slot at `key` has already been loaded into the overlay this transaction.
@@ -199,7 +176,7 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
         key: Word,
         skip_cold_load: bool,
     ) -> Result<(StorageSlotHandle<'a, 'db>, bool), LoadError> {
-        let Self { address, storage, discards_storage, inner } = self;
+        let Self { address, storage, inner } = self;
         let (slot, is_cold) = match storage.slots.entry(key) {
             hash_map::Entry::Occupied(entry) => {
                 // An already-loaded slot has no cold database read to skip, so the skip only
@@ -222,8 +199,7 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
                 if skip_cold_load && !is_warm {
                     return Err(LoadError::ColdLoadSkipped);
                 }
-                let value =
-                    inner.read_unloaded_slot(address, &key, storage.wiped || discards_storage)?;
+                let value = inner.read_unloaded_slot(address, &key)?;
                 (entry.insert(StorageSlot::loaded(value, is_warm)), !is_warm)
             }
         };
@@ -234,29 +210,18 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
         Ok((StorageSlotHandle { address, key, slot, inner }, is_cold))
     }
 
-    /// Marks all of the account's prior persistent storage as deleted.
+    /// Drops the transaction's writes: every loaded slot's current value returns to its
+    /// transaction-boundary original. Storage carries no status, so the account's persisted words
+    /// stay.
     ///
-    /// Only called during transaction finalization (selfdestruct and EIP-161 dead-account
-    /// deletion), after the last revertible scope, so the wipe is not journaled. Loaded slot
-    /// entries are kept with their `current` value reset to zero and their `original` value kept:
-    /// wiped slots resolve to zero on re-load, and the reset turns the transaction's prior writes
-    /// into unchanged reads of the slot's original value, which keeps a destroyed account's storage
-    /// accesses visible to the EIP-7928 block access list (execution-specs `destroy_storage`
-    /// converts writes to reads).
+    /// Only called during transaction finalization, for a destroyed account, after the last
+    /// revertible scope, so it is not journaled. The dropped writes become unchanged reads, which
+    /// keeps a destroyed account's storage accesses visible to the EIP-7928 block access list
+    /// (execution-specs `destroy_storage` converts writes to reads).
     #[inline]
-    pub fn wipe(&mut self) {
-        self.storage.wiped = true;
-        self.zero_loaded();
-    }
-
-    /// Resets every loaded slot to zero, keeping the account's unloaded storage.
-    ///
-    /// Like [`Self::wipe`], this is only called during transaction finalization, so it is not
-    /// journaled.
-    #[inline]
-    pub(crate) fn zero_loaded(&mut self) {
-        self.storage.slots.iter_mut().for_each(|(_, slot)| {
-            slot.value.set_current(Word::ZERO);
+    pub(crate) fn discard_writes(&mut self) {
+        self.storage.slots.values_mut().for_each(|slot| {
+            slot.value.set_current(slot.value.original);
         });
     }
 }
@@ -376,12 +341,10 @@ mod tests {
         SpecId, Version,
         evm::{
             CacheDB,
-            bal::{AccountBal, Bal, BalChanges, BalError, BlockAccessIndex},
             state::{AccountInfo, State},
         },
     };
-    use alloc::{sync::Arc, vec};
-    use alloy_eip7928::StorageChange;
+    use alloc::vec;
     use alloy_primitives::Address;
 
     #[test]
@@ -433,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_wipe_preserves_warm_slots_in_merged_storage_map() {
+    fn discarded_writes_keep_warmth_and_persisted_words() {
         let account = Address::with_last_byte(0x19);
         let warm_key = Word::ONE;
         let cold_key = Word::from(2);
@@ -446,20 +409,12 @@ mod tests {
         state.prewarm_storage_slot(&account, warm_key);
         state.storage_slot(&account, cold_key).unwrap().write(Word::from(5));
 
-        state.storage(&account).unwrap().wipe();
+        state.storage(&account).unwrap().discard_writes();
         assert!(state.storage_slot(&account, warm_key).unwrap().is_warm());
         assert!(!state.storage_slot(&account, cold_key).unwrap().is_warm());
-        assert_eq!(state.storage_slot(&account, warm_key).unwrap().current(), Word::ZERO);
-        assert_eq!(state.storage_slot(&account, cold_key).unwrap().current(), Word::ZERO);
-
-        let pending = state.take_pending_state();
-        let overlay = pending
-            .accounts
-            .get(&account)
-            .map(|account| &account.storage)
-            .expect("wipe must be emitted");
-        assert!(overlay.wiped);
-        assert!(overlay.changed_slots().next().is_none());
+        assert_eq!(state.storage_slot(&account, warm_key).unwrap().current(), Word::from(3));
+        assert_eq!(state.storage_slot(&account, cold_key).unwrap().current(), Word::from(4));
+        assert!(!state.take_pending_state().accounts[&account].storage.is_changed());
     }
 
     #[test]
@@ -591,39 +546,5 @@ mod tests {
         let mut slot = state.storage_slot(&address, key).unwrap();
         assert!(slot.is_warm());
         assert!(!slot.warm(), "base-prewarmed slot must not report a cold transition");
-    }
-
-    #[test]
-    fn created_account_slot_reads_keep_strict_bal_coverage() {
-        let creator = Address::with_last_byte(0x50);
-        let address = Address::with_last_byte(0x51);
-        let (covered, uncovered) = (Word::from(7), Word::from(9));
-        let mut account = AccountBal::default();
-        account.storage.storage.insert(
-            covered,
-            BalChanges::new(vec![StorageChange::new(BlockAccessIndex::new(1), Word::from(42))]),
-        );
-        let mut database = CacheDB::default();
-        database.insert_account_info(&address, AccountInfo::default().with_balance(Word::ONE));
-        database.insert_account_storage(&address, &uncovered, &Word::from(20));
-        let mut state = State::new(database);
-        state.set_bal(Arc::new(Bal::from_iter([(address, account)])));
-        state.set_bal_index(BlockAccessIndex::new(2));
-        let version = Version::base(SpecId::LONDON);
-        state.create_account(&creator, &address, &Word::ZERO, version.features).unwrap().unwrap();
-
-        // The created account reads zero, but a slot missing from the BAL is still invalid.
-        let error = state.storage_slot(&address, uncovered).unwrap_err();
-        assert!(error.downcast_ref::<BalError>().is_some());
-        let error = state.storage_slot_untracked(&address, &uncovered).unwrap_err();
-        assert!(error.downcast_ref::<BalError>().is_some());
-        assert!(!state.accounts[&address].storage.slots.contains_key(&uncovered));
-
-        assert_eq!(state.storage_slot(&address, covered).unwrap().current(), Word::ZERO);
-        assert_eq!(state.storage_slot_untracked(&address, &covered).unwrap(), Word::ZERO);
-
-        // With database fallback enabled, an uncovered slot is allowed and still reads zero.
-        state.set_allow_bal_db_fallback(true);
-        assert_eq!(state.storage_slot(&address, uncovered).unwrap().current(), Word::ZERO);
     }
 }
