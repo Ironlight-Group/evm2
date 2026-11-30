@@ -592,7 +592,7 @@ mod tests {
             Err(self.error.clone())
         }
 
-        fn get_storage(&mut self, _address: &Address, _key: &Word) -> DbResult<Word> {
+        fn get_storage(&mut self, _address: &AccountKey, _key: &WordIndex) -> DbResult<Word> {
             Err(self.error.clone())
         }
 

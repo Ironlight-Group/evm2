@@ -132,16 +132,9 @@ impl StateChangeSink for BalWriter<'_> {
     }
 
     #[inline]
-    fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
-        self.bal
-            .accounts
-            .entry(change.account)
-            .or_default()
-            .storage
-            .storage
-            .entry(change.word)
-            .or_default()
-            .update(self.index, &change.original, change.current);
+    fn storage(&mut self, _: StorageChange) -> Result<(), Self::Error> {
+        // TODO: record storage once block access lists use the storage key, which names an
+        // account id and no address.
         Ok(())
     }
 

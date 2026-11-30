@@ -11,12 +11,11 @@ use crate::{
         MessageResult, MessageResultExt, StackBacking, Word, op,
     },
     registry::{HandlerResult, TxRequest},
-    storage_key::{StorageKey, StorageKeyMap},
     utils::address_to_word,
 };
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use alloy_consensus::{TxLegacy, transaction::Recovered};
-use alloy_primitives::{Address, B256, Bytes, Log};
+use alloy_primitives::{Address, B256, Bytes, Log, map::HashMap};
 use core::{assert_matches, ops::Range};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,9 +47,9 @@ pub(crate) struct TestHost {
     pub(crate) is_cold: bool,
     pub(crate) is_touched: bool,
     pub(crate) missing_block_hash: bool,
-    pub(crate) storage: StorageKeyMap<Word>,
-    pub(crate) original_storage: StorageKeyMap<Word>,
-    pub(crate) transient_storage: StorageKeyMap<Word>,
+    pub(crate) storage: HashMap<(Address, Word), Word>,
+    pub(crate) original_storage: HashMap<(Address, Word), Word>,
+    pub(crate) transient_storage: HashMap<(Address, Word), Word>,
     pub(crate) logs: Vec<Log>,
     pub(crate) execute_result: MessageResult<TestTypes>,
     pub(crate) execute_error: Option<crate::ExecutionError>,
@@ -78,9 +77,9 @@ impl Default for TestHost {
             is_cold: false,
             is_touched: false,
             missing_block_hash: false,
-            storage: StorageKeyMap::default(),
-            original_storage: StorageKeyMap::default(),
-            transient_storage: StorageKeyMap::default(),
+            storage: HashMap::default(),
+            original_storage: HashMap::default(),
+            transient_storage: HashMap::default(),
             logs: Vec::new(),
             execute_result: MessageResultExt {
                 stop: InstrStop::Return,
@@ -169,7 +168,7 @@ impl Host<TestTypes> for TestHost {
             return Err(InstrStop::OutOfGas.into());
         }
         Ok(SLoad {
-            value: self.storage.get(&StorageKey::new(*address, *key)).copied().unwrap_or_default(),
+            value: self.storage.get(&(*address, *key)).copied().unwrap_or_default(),
             is_cold: self.is_cold,
             _non_exhaustive: (),
         })
@@ -185,7 +184,7 @@ impl Host<TestTypes> for TestHost {
         if skip_cold_load && self.is_cold {
             return Err(InstrStop::OutOfGas.into());
         }
-        let storage_key = StorageKey::new(*address, *key);
+        let storage_key = (*address, *key);
         let present_value = self.storage.get(&storage_key).copied().unwrap_or_default();
         let original_value = *self.original_storage.entry(storage_key).or_insert(present_value);
         if value.is_zero() {
@@ -203,11 +202,11 @@ impl Host<TestTypes> for TestHost {
     }
 
     fn tload(&mut self, address: &Address, key: &Word) -> Word {
-        self.transient_storage.get(&StorageKey::new(*address, *key)).copied().unwrap_or_default()
+        self.transient_storage.get(&(*address, *key)).copied().unwrap_or_default()
     }
 
     fn tstore(&mut self, address: &Address, key: &Word, value: &Word) {
-        self.transient_storage.insert(StorageKey::new(*address, *key), *value);
+        self.transient_storage.insert((*address, *key), *value);
     }
 
     fn log(&mut self, address: &Address, topics: Cow<'_, [B256]>, data: Cow<'_, [u8]>) {

@@ -728,7 +728,7 @@ impl DynDatabase for NoStorageDb {
         DynDatabase::get_code_by_hash(&mut self.0, code_hash)
     }
 
-    fn get_storage(&mut self, _address: &Address, _key: &Word) -> DbResult<Word> {
+    fn get_storage(&mut self, _address: &AccountKey, _key: &WordIndex) -> DbResult<Word> {
         Err(DatabaseError::new(AnyError::from("no storage"), true))
     }
 

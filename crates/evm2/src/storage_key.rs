@@ -1,58 +1,40 @@
 use crate::interpreter::Word;
 use alloy_primitives::{
-    Address, FixedBytes, U256,
-    map::{AddressMap, FbBuildHasher, HashMap, HashSet, U256Map},
-};
-use core::{
-    cmp::Ordering,
-    hash::{Hash, Hasher},
-    mem,
+    Address,
+    map::{HashMap, HashSet},
 };
 
-/// Owner of persistent storage.
-pub type AccountKey = Address;
+/// Owner of persistent storage: an account id, big-endian in the last 4 bytes of the address.
+pub type AccountKey = u32;
 
 /// Position of a storage word within its account. Not the 32-byte [`Word`] value type.
-pub type WordIndex = U256;
+pub type WordIndex = u32;
 
 /// Hash map keyed by storage owner.
-pub type AccountKeyMap<V> = AddressMap<V>;
+pub type AccountKeyMap<V> = HashMap<AccountKey, V>;
 
 /// Hash map keyed by word position.
-pub type WordIndexMap<V> = U256Map<V>;
-
-const WORD_INDEX_LEN: usize = mem::size_of::<WordIndex>();
-const STORAGE_KEY_LEN: usize = mem::size_of::<StorageKey>();
+pub type WordIndexMap<V> = HashMap<WordIndex, V>;
 
 /// Hash map keyed by storage account and word.
-pub type StorageKeyMap<V> = HashMap<StorageKey, V, FbBuildHasher<STORAGE_KEY_LEN>>;
+pub type StorageKeyMap<V> = HashMap<StorageKey, V>;
 
 /// Hash set keyed by storage account and word.
-pub type StorageKeySet = HashSet<StorageKey, FbBuildHasher<STORAGE_KEY_LEN>>;
+pub type StorageKeySet = HashSet<StorageKey>;
 
-/// Storage key for account and word pairs.
-#[derive(Clone, Copy, Debug, Default, Eq)]
+/// Storage key for account and word pairs. Orders by account, then by word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[repr(C)]
 pub struct StorageKey {
     account: AccountKey,
-    /// Big-endian, so the bytes compare like the numeric word index.
-    word: FixedBytes<WORD_INDEX_LEN>,
+    word: WordIndex,
 }
-
-const _: () = assert!(STORAGE_KEY_LEN == mem::size_of::<AccountKey>() + WORD_INDEX_LEN);
 
 impl StorageKey {
     /// Creates a storage key from an account and a word index.
     #[inline]
     pub const fn new(account: AccountKey, word: WordIndex) -> Self {
-        Self { account, word: FixedBytes(word.to_be_bytes()) }
-    }
-
-    /// Creates the storage key the interpreter addresses with an account address and a slot.
-    #[inline]
-    pub const fn from_slot(address: &Address, slot: &Word) -> Self {
-        Self::new(account_key(address), word_index(slot))
+        Self { account, word }
     }
 
     /// Returns the account.
@@ -64,55 +46,36 @@ impl StorageKey {
     /// Returns the word index.
     #[inline]
     pub const fn word(self) -> WordIndex {
-        WordIndex::from_be_bytes(self.word.0)
-    }
-
-    #[inline]
-    const fn as_fixed_bytes(&self) -> &FixedBytes<STORAGE_KEY_LEN> {
-        // SAFETY: `StorageKey` is `repr(C)` and contains exactly an `AccountKey` followed by the
-        // word bytes; both are transparent fixed-byte wrappers, and the size assertion above
-        // rules out padding.
-        unsafe { &*(core::ptr::from_ref(self).cast::<FixedBytes<STORAGE_KEY_LEN>>()) }
+        self.word
     }
 }
+
+/// A slot the interpreter addressed past the last storage word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("slot {0} is past storage word {max}", max = WordIndex::MAX)]
+pub struct SlotOutOfRange(pub Word);
 
 /// Returns the storage owner of the account the interpreter addresses.
 #[inline]
 pub const fn account_key(address: &Address) -> AccountKey {
-    *address
+    let [.., a, b, c, d] = address.0.0;
+    AccountKey::from_be_bytes([a, b, c, d])
+}
+
+/// Returns the word index of a slot held in the state overlay.
+///
+/// # Panics
+/// When the slot is past the last storage word, which a slot loaded into the overlay never is.
+#[inline]
+pub(crate) fn loaded_word_index(slot: &Word) -> WordIndex {
+    word_index(slot).expect("the state overlay refuses slots past the last storage word")
 }
 
 /// Returns the word index of the slot the interpreter addresses.
+///
+/// # Errors
+/// [`SlotOutOfRange`] when the slot is past the last storage word.
 #[inline]
-pub const fn word_index(slot: &Word) -> WordIndex {
-    *slot
-}
-
-impl PartialEq for StorageKey {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_fixed_bytes() == other.as_fixed_bytes()
-    }
-}
-
-/// Orders by account, then by word: the big-endian word bytes compare like the numeric index.
-impl Ord for StorageKey {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_fixed_bytes().cmp(other.as_fixed_bytes())
-    }
-}
-
-impl PartialOrd for StorageKey {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Hash for StorageKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write(self.as_fixed_bytes().as_slice());
-    }
+pub fn word_index(slot: &Word) -> Result<WordIndex, SlotOutOfRange> {
+    WordIndex::try_from(*slot).map_err(|_| SlotOutOfRange(*slot))
 }

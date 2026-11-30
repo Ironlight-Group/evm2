@@ -1154,7 +1154,11 @@ mod tests {
             Ok(Bytecode::default())
         }
 
-        fn get_storage(&mut self, _address: &Address, _key: &Word) -> Result<Word, Self::Error> {
+        fn get_storage(
+            &mut self,
+            _address: &AccountKey,
+            _key: &WordIndex,
+        ) -> Result<Word, Self::Error> {
             let _ = Rc::strong_count(&self.marker);
             Ok(Word::from(9))
         }
@@ -1186,7 +1190,11 @@ mod tests {
             Ok(Bytecode::default())
         }
 
-        fn get_storage(&mut self, _address: &Address, _key: &Word) -> Result<Word, Self::Error> {
+        fn get_storage(
+            &mut self,
+            _address: &AccountKey,
+            _key: &WordIndex,
+        ) -> Result<Word, Self::Error> {
             Ok(Word::ZERO)
         }
 

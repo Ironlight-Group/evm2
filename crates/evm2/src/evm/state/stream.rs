@@ -4,7 +4,7 @@ use super::{AccountInfo, StorageOverlay};
 use crate::{
     bytecode::Bytecode,
     interpreter::Word,
-    storage_key::{AccountKey, WordIndex, account_key, word_index},
+    storage_key::{AccountKey, WordIndex, account_key, loaded_word_index},
 };
 use alloy_primitives::{Address, B256};
 use auto_impl::auto_impl;
@@ -89,7 +89,7 @@ impl<'a> AccountChanges<'a> {
             if slot.is_changed(storage.wiped) {
                 sink.storage(StorageChange {
                     account: account_key(&address),
-                    word: word_index(&key),
+                    word: loaded_word_index(&key),
                     original: value.original,
                     current: value.current,
                 })?;

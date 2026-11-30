@@ -6,7 +6,7 @@ use super::{
 use crate::{
     bytecode::Bytecode,
     interpreter::Word,
-    storage_key::{AccountKeyMap, StorageKey, WordIndexMap},
+    storage_key::{AccountKeyMap, StorageKey, WordIndexMap, account_key},
 };
 use alloc::vec::Vec;
 use alloy_primitives::{
@@ -149,11 +149,13 @@ impl StateChangeSink for BlockStateAccumulator {
             } else {
                 self.storage_wipes.remove(&change.address);
             }
-            self.storage.remove(&change.address);
+            self.storage.remove(&account_key(&change.address));
         } else if created {
             // Only a newly created delta can have slots recorded against pre-block storage: while
             // the delta exists, `storage` and `storage_wipe` already treat the account as created.
-            if let hash_map::Entry::Occupied(mut entry) = self.storage.entry(change.address) {
+            if let hash_map::Entry::Occupied(mut entry) =
+                self.storage.entry(account_key(&change.address))
+            {
                 entry.get_mut().retain(|_, delta| {
                     delta.original = Word::ZERO;
                     !delta.current.is_zero()
@@ -172,31 +174,25 @@ impl StateChangeSink for BlockStateAccumulator {
         if record_wipe {
             self.storage_wipes.insert(address);
         }
-        self.storage.remove(&address);
+        self.storage.remove(&account_key(&address));
         Ok(())
     }
 
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
-        let account_created =
-            self.accounts.get(&change.account).is_some_and(|account| account.original.is_none());
-        let storage_replaced = self.storage_wipes.contains(&change.account) || account_created;
+        // The key names no address, so a wipe or a creation of its account does not change how
+        // the delta is kept.
         let slots = self.storage.entry(change.account).or_default();
         match slots.entry(change.word) {
             hash_map::Entry::Occupied(mut entry) => {
                 let delta = entry.get_mut();
                 delta.set_current(change.current);
-                if (storage_replaced && delta.current.is_zero())
-                    || (!storage_replaced && !delta.is_changed())
-                {
+                if !delta.is_changed() {
                     entry.remove();
                 }
             }
             hash_map::Entry::Vacant(entry) => {
-                if (storage_replaced && !change.current.is_zero())
-                    || (!storage_replaced && change.original != change.current)
-                {
-                    let original = if account_created { Word::ZERO } else { change.original };
-                    entry.insert(Tracked::from_parts(original, change.current));
+                if change.original != change.current {
+                    entry.insert(Tracked::from_parts(change.original, change.current));
                 }
             }
         }

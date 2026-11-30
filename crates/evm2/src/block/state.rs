@@ -7,7 +7,7 @@ use super::bundle_state::{
 use crate::{
     bytecode::Bytecode,
     evm::AccountInfo,
-    storage_key::{AccountKey, WordIndex, account_key},
+    storage_key::{AccountKey, WordIndex, account_key, loaded_word_index},
 };
 use alloc::vec::Vec;
 use alloy_primitives::{
@@ -76,10 +76,9 @@ impl BlockState {
         let info_changed = changes.is_info_changed();
         let original = changes.original.map(AccountInfo::clone_no_code);
         let current = changes.current.map(AccountInfo::clone_no_code);
-        let slots = changes
-            .storage
-            .changed_slots()
-            .map(|(&key, value)| (key, StorageSlot::new_changed(value.original, value.current)));
+        let slots = changes.storage.changed_slots().map(|(key, value)| {
+            (loaded_word_index(key), StorageSlot::new_changed(value.original, value.current))
+        });
         let Some(update) = update else {
             if info_changed {
                 self.commit_account(address, original, current, created);

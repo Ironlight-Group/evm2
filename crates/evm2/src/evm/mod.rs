@@ -3987,8 +3987,8 @@ mod tests {
 
             fn get_storage(
                 &mut self,
-                _address: &Address,
-                _key: &Word,
+                _address: &AccountKey,
+                _key: &WordIndex,
             ) -> Result<Word, Self::Error> {
                 Err(FailingDbError)
             }
@@ -4095,8 +4095,8 @@ mod tests {
 
             fn get_storage(
                 &mut self,
-                _address: &Address,
-                _key: &Word,
+                _address: &AccountKey,
+                _key: &WordIndex,
             ) -> Result<Word, Self::Error> {
                 Ok(Word::ZERO)
             }

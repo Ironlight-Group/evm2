@@ -348,7 +348,7 @@ impl core::ops::AddAssign for DbStatsCounts {
 pub struct DbStats<D> {
     db: D,
     counts: DbStatsCounts,
-    last_storage_address: Option<Address>,
+    last_storage_address: Option<AccountKey>,
     storage_address_streak: u64,
 }
 
@@ -551,7 +551,7 @@ mod tests {
             Ok(Bytecode::default())
         }
 
-        fn get_storage(&mut self, _address: &Address, _key: &Word) -> DbResult<Word> {
+        fn get_storage(&mut self, _address: &AccountKey, _key: &WordIndex) -> DbResult<Word> {
             Ok(Word::ZERO)
         }
 
@@ -694,7 +694,7 @@ mod tests {
             Err(RefDbError(self.0))
         }
 
-        fn get_storage(&self, _: &Address, _: &Word) -> Result<Word, Self::Error> {
+        fn get_storage(&self, _: &AccountKey, _: &WordIndex) -> Result<Word, Self::Error> {
             Err(RefDbError(self.0))
         }
 

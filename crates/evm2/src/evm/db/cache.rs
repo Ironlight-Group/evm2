@@ -12,7 +12,10 @@ use crate::{
         },
     },
     interpreter::Word,
-    storage_key::{AccountKey, AccountKeyMap, WordIndex, WordIndexMap},
+    storage_key::{
+        AccountKey, AccountKeyMap, WordIndex, WordIndexMap, account_key, loaded_word_index,
+        word_index,
+    },
 };
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY,
@@ -168,11 +171,13 @@ impl<ExtDB> CacheDB<ExtDB> {
             let wiped = overlay.wiped || entry.discards_storage();
             let mut changed_slots = overlay.changed_slots().peekable();
             if wiped || changed_slots.peek().is_some() {
-                let storage = self.cache.storage.entry(address).or_default();
+                let storage = self.cache.storage.entry(account_key(&address)).or_default();
                 if wiped {
                     storage.wipe();
                 }
-                storage.slots.extend(changed_slots.map(|(&key, slot)| (key, slot.current)));
+                storage.slots.extend(
+                    changed_slots.map(|(key, slot)| (loaded_word_index(key), slot.current)),
+                );
             }
 
             if let Some((code_hash, code)) = entry.changed_code() {
@@ -185,7 +190,7 @@ impl<ExtDB> CacheDB<ExtDB> {
                 Some(account) => self.insert_account_info(&address, account.clone_no_code()),
                 None => {
                     self.cache.accounts.insert(address, None);
-                    self.cache.storage.entry(address).or_default().wipe();
+                    self.cache.storage.entry(account_key(&address)).or_default().wipe();
                 }
             }
         }
@@ -225,9 +230,13 @@ impl<ExtDB> CacheDB<ExtDB> {
     }
 
     /// Inserts persistent storage without modifying cached account info.
+    ///
+    /// # Panics
+    /// When `key` is past the last storage word.
     #[inline]
     pub fn insert_account_storage(&mut self, address: &Address, key: &Word, value: &Word) {
-        self.cache.storage.entry(*address).or_default().slots.insert(*key, *value);
+        let word = word_index(key).expect("a stored slot is a storage word");
+        self.cache.storage.entry(account_key(address)).or_default().slots.insert(word, *value);
     }
 
     /// Drops all cached storage for `address` and returns it.
@@ -241,7 +250,7 @@ impl<ExtDB> CacheDB<ExtDB> {
     /// selfdestruct): those reads still return zero.
     #[inline]
     pub fn remove_account_storage(&mut self, address: &Address) -> Option<AccountStorageCache> {
-        self.cache.storage.remove(address)
+        self.cache.storage.remove(&account_key(address))
     }
 
     /// Sets a historical block hash.
@@ -283,7 +292,7 @@ impl<ExtDB> StateChangeSink for CacheDB<ExtDB> {
     #[inline]
     fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
         self.bal_context.storage_wipe(address)?;
-        self.cache.storage.entry(address).or_default().wipe();
+        self.cache.storage.entry(account_key(&address)).or_default().wipe();
         Ok(())
     }
 
@@ -306,7 +315,7 @@ impl<ExtDB> StateChangeSink for CacheDB<ExtDB> {
             Some(info) => self.insert_account_info(&change.address, info.clone()),
             None => {
                 self.cache.accounts.insert(change.address, None);
-                self.cache.storage.entry(change.address).or_default().wipe();
+                self.cache.storage.entry(account_key(&change.address)).or_default().wipe();
             }
         }
         Ok(())
@@ -381,44 +390,14 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &AccountKey, key: &WordIndex) -> DbResult<Word> {
-        // Serve the slot from the attached read BAL when it covers a write strictly before the
-        // current index; otherwise fall through to the cache/database.
-        match self.bal_context.bal_storage(address, key) {
-            Ok(Some(value)) => return Ok(value),
-            Ok(None) => {}
-            Err(err) => return Err(DatabaseError::new(err, false)),
-        }
-
-        // A cached slot can be a locally committed write even when the backing account is absent.
-        // Only use account absence to suppress uncached backing-storage reads.
-        match self.cache.storage.entry(*address) {
-            Entry::Occupied(mut entry) => {
-                let storage = entry.get_mut();
-                match storage.slots.entry(*key) {
-                    Entry::Occupied(slot) => Ok(*slot.get()),
-                    Entry::Vacant(slot) => {
-                        if storage.wiped {
-                            return Ok(Word::ZERO);
-                        }
-                        if self.cache.accounts.get(address).is_some_and(Option::is_none) {
-                            return Ok(Word::ZERO);
-                        }
-                        let value = self.db.get_storage(address, key)?;
-                        Ok(*slot.insert(value))
-                    }
-                }
-            }
-            Entry::Vacant(entry) => {
-                if self.cache.accounts.get(address).is_some_and(Option::is_none) {
-                    return Ok(Word::ZERO);
-                }
-                let value = self.db.get_storage(address, key)?;
-                let mut storage = AccountStorageCache::default();
-                storage.slots.insert(*key, value);
-                entry.insert(storage);
-                Ok(value)
-            }
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
+        // The key names no address, so neither the read BAL nor a cached absent account answers
+        // for it: a miss always reads the backing database.
+        let storage = self.cache.storage.entry(*account).or_default();
+        match storage.slots.entry(*word) {
+            Entry::Occupied(slot) => Ok(*slot.get()),
+            Entry::Vacant(_) if storage.wiped => Ok(Word::ZERO),
+            Entry::Vacant(slot) => Ok(*slot.insert(self.db.get_storage(account, word)?)),
         }
     }
 
@@ -461,8 +440,12 @@ mod typed {
         }
 
         #[inline]
-        fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
-            DynDatabase::get_storage(self, address, key)
+        fn get_storage(
+            &mut self,
+            account: &AccountKey,
+            word: &WordIndex,
+        ) -> Result<Word, Self::Error> {
+            DynDatabase::get_storage(self, account, word)
         }
 
         #[inline]
@@ -579,7 +562,11 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        fn get_storage(&mut self, _address: &Address, _key: &Word) -> Result<Word, Self::Error> {
+        fn get_storage(
+            &mut self,
+            _address: &AccountKey,
+            _key: &WordIndex,
+        ) -> Result<Word, Self::Error> {
             self.storage_loads += 1;
             Ok(self.storage)
         }
