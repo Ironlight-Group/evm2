@@ -19,8 +19,8 @@ use alloy_primitives::{
 /// reverts.
 ///
 /// Storage carries no status: a storage wipe or an account's creation or deletion changes no
-/// word here, so only the words a transaction writes change. An account whose info is unchanged
-/// has no transition, whatever happens to its storage.
+/// word here, so only the words a transaction writes change. Storage changes never add an
+/// account transition.
 #[derive(Clone, Debug, Default)]
 pub struct BlockState {
     transitions: AddressMap<TransitionAccount>,
@@ -35,6 +35,9 @@ impl BlockState {
     }
 
     /// Applies a collected transaction to the block's transitions.
+    ///
+    /// Every account in `changes` gets a transition, even one whose info is unchanged, so pass
+    /// only the accounts the transaction wrote.
     pub fn commit(&mut self, changes: &TransactionChanges) {
         self.contracts.extend(changes.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
         for (address, account) in &changes.accounts {
@@ -51,7 +54,8 @@ impl BlockState {
     }
 
     /// Commits one account's finalized evm2 transaction changes into the block without
-    /// materializing EVM state. Accounts that were only loaded are skipped.
+    /// materializing EVM state. An account whose info is unchanged gets no transition, whatever
+    /// happens to its storage.
     ///
     /// When `update` is set, the committed account is also recorded into it for execution state
     /// hooks.
