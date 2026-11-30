@@ -1,8 +1,8 @@
-use crate::evm::AccountInfo;
-use alloy_primitives::{
-    U256,
-    map::{HashMap, U256Map},
+use crate::{
+    evm::AccountInfo,
+    storage_key::{AccountKeyMap, WordIndexMap},
 };
+use alloy_primitives::{U256, map::HashMap};
 
 /// Plain account of StateDatabase.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,11 +69,16 @@ impl StorageSlot {
 /// This storage represent values that are before block changed.
 ///
 /// Note: Storage that we get EVM contains original values before block changed.
-pub type StorageWithOriginalValues = U256Map<StorageSlot>;
+pub type StorageWithOriginalValues = WordIndexMap<StorageSlot>;
 
 /// Simple plain storage that does not have previous value.
 /// This is used for loading from database, cache and for bundle state.
-pub type PlainStorage = U256Map<U256>;
+pub type PlainStorage = WordIndexMap<U256>;
+
+/// Storage of every account in a bundle, keyed by account, then word.
+///
+/// Storage carries no status: a destroyed or created account leaves its words as they are.
+pub type BundleStorage = AccountKeyMap<StorageWithOriginalValues>;
 
 impl From<AccountInfo> for PlainAccount {
     fn from(info: AccountInfo) -> Self {

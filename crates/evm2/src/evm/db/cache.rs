@@ -12,6 +12,7 @@ use crate::{
         },
     },
     interpreter::Word,
+    storage_key::{AccountKey, AccountKeyMap, WordIndex, WordIndexMap},
 };
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY,
@@ -26,7 +27,7 @@ pub type InMemoryDB = CacheDB<EmptyDB>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountStorageCache {
     /// Cached persistent slots for this account.
-    pub slots: U256Map<Word>,
+    pub slots: WordIndexMap<Word>,
     /// Whether missing slots are known to be zero because storage was wiped.
     pub wiped: bool,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
@@ -55,7 +56,7 @@ pub struct Cache {
     /// Contracts keyed by code hash.
     pub contracts: B256Map<Bytecode>,
     /// Persistent storage keyed by account, then slot.
-    pub storage: AddressMap<AccountStorageCache>,
+    pub storage: AccountKeyMap<AccountStorageCache>,
     /// Cached block hashes keyed by block number.
     pub block_hashes: U256Map<B256>,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
@@ -91,7 +92,7 @@ impl Default for Cache {
         Self {
             accounts: AddressMap::default(),
             contracts,
-            storage: AddressMap::default(),
+            storage: AccountKeyMap::default(),
             block_hashes: U256Map::default(),
             _non_exhaustive: (),
         }
@@ -289,11 +290,11 @@ impl<ExtDB> StateChangeSink for CacheDB<ExtDB> {
     #[inline]
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
         self.bal_context.storage(change)?;
-        let storage = self.cache.storage.entry(change.address).or_default();
+        let storage = self.cache.storage.entry(change.account).or_default();
         if storage.wiped && change.current.is_zero() {
-            storage.slots.remove(&change.key);
+            storage.slots.remove(&change.word);
         } else {
-            storage.slots.insert(change.key, change.current);
+            storage.slots.insert(change.word, change.current);
         }
         Ok(())
     }
@@ -380,7 +381,7 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
+    fn get_storage(&mut self, address: &AccountKey, key: &WordIndex) -> DbResult<Word> {
         // Serve the slot from the attached read BAL when it covers a write strictly before the
         // current index; otherwise fall through to the cache/database.
         match self.bal_context.bal_storage(address, key) {

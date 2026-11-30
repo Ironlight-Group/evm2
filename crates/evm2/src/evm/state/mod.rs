@@ -34,7 +34,7 @@ use crate::{
     EvmFeatures, LoadError, Version,
     bytecode::Bytecode,
     interpreter::{InstrStop, Word},
-    storage_key::{StorageKey, StorageKeyMap},
+    storage_key::{StorageKey, StorageKeyMap, account_key, word_index},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{
@@ -221,7 +221,7 @@ impl StateInner<'_> {
             self.database.check_bal_storage(address, key)?;
             Ok(Word::ZERO)
         } else {
-            self.database.get_storage(address, key)
+            self.database.get_storage(&account_key(address), &word_index(key))
         }
     }
 }
@@ -479,7 +479,7 @@ impl<'a> State<'a> {
     /// ignoring the in-flight transaction overlay.
     #[inline]
     pub fn read_committed_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        self.inner.database.get_storage(address, key)
+        self.inner.database.get_storage(&account_key(address), &word_index(key))
     }
 
     /// Rereads a loaded storage slot as a first load would, making the value read both its
@@ -831,12 +831,15 @@ impl<'a> State<'a> {
     /// Loads transient (EIP-1153) storage.
     #[must_use]
     pub fn tload(&mut self, address: &Address, key: &Word) -> Word {
-        self.transient_storage.get(&StorageKey::new(*address, *key)).copied().unwrap_or_default()
+        self.transient_storage
+            .get(&StorageKey::from_slot(address, key))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Stores transient (EIP-1153) storage.
     pub fn tstore(&mut self, address: &Address, key: &Word, value: &Word) {
-        match self.transient_storage.entry(StorageKey::new(*address, *key)) {
+        match self.transient_storage.entry(StorageKey::from_slot(address, key)) {
             hash_map::Entry::Occupied(mut entry) => {
                 let previous = *entry.get();
                 if previous == *value {
@@ -873,8 +876,8 @@ impl<'a> State<'a> {
     /// work in EIP-1153 storage and must consume it before transaction scratch is cleared.
     pub fn take_transient_storage(&mut self, address: &Address) -> Vec<(Word, Word)> {
         self.transient_storage
-            .extract_if(|key, _| key.address() == *address)
-            .map(|(key, value)| (key.key(), value))
+            .extract_if(|key, _| key.account() == account_key(address))
+            .map(|(key, value)| (key.word(), value))
             .collect()
     }
 
@@ -911,10 +914,11 @@ impl<'a> State<'a> {
                 }
                 JournalEntry::TransientStorageChange { address, key, previous } => match previous {
                     Some(previous) if !previous.is_zero() => {
-                        self.transient_storage.insert(StorageKey::new(address, key), previous);
+                        self.transient_storage
+                            .insert(StorageKey::from_slot(&address, &key), previous);
                     }
                     _ => {
-                        self.transient_storage.remove(&StorageKey::new(address, key));
+                        self.transient_storage.remove(&StorageKey::from_slot(&address, &key));
                     }
                 },
                 JournalEntry::StorageWarmed { address, key } => {

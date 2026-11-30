@@ -89,7 +89,7 @@ fn state_change_consumer() -> HandlerResult<()> {
         result.is_success(),
         consumer.account_changes,
         consumer.storage_changes.len(),
-        storage_change.key,
+        storage_change.word,
         storage_change.current,
     );
 
@@ -101,8 +101,8 @@ fn state_change_consumer() -> HandlerResult<()> {
     assert_eq!(
         *storage_change,
         StorageChange {
-            address: target,
-            key: U256::ONE,
+            account: target,
+            word: U256::ONE,
             original: U256::ZERO,
             current: U256::from(0xdead_u64),
         }

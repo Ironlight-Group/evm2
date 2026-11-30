@@ -3,11 +3,15 @@
 use super::{
     AccountChangeRef, AccountInfo, StateChangeSink, StateChangeSource, StorageChange, Tracked,
 };
-use crate::{bytecode::Bytecode, interpreter::Word, storage_key::StorageKey};
+use crate::{
+    bytecode::Bytecode,
+    interpreter::Word,
+    storage_key::{AccountKeyMap, StorageKey, WordIndexMap},
+};
 use alloc::vec::Vec;
 use alloy_primitives::{
     Address, B256,
-    map::{AddressMap, AddressSet, B256Map, U256Map, hash_map},
+    map::{AddressMap, AddressSet, B256Map, hash_map},
 };
 use core::convert::Infallible;
 
@@ -19,7 +23,7 @@ pub struct BlockStateAccumulator {
     storage_wipes: AddressSet,
     /// Storage deltas keyed by account, then slot. Accounts have no empty slot maps, so wiping or
     /// recreating an account touches only its own slots.
-    storage: AddressMap<U256Map<Tracked<Word>>>,
+    storage: AccountKeyMap<WordIndexMap<Tracked<Word>>>,
     code: B256Map<Bytecode>,
 }
 
@@ -61,8 +65,8 @@ impl BlockStateAccumulator {
     /// before this slot and treat [`Tracked::current`] as the value to write after the wipe.
     #[inline]
     pub fn storage(&self) -> impl Iterator<Item = (StorageKey, &Tracked<Word>)> {
-        self.storage.iter().flat_map(|(&address, slots)| {
-            slots.iter().map(move |(&key, delta)| (StorageKey::new(address, key), delta))
+        self.storage.iter().flat_map(|(&account, words)| {
+            words.iter().map(move |(&word, delta)| (StorageKey::new(account, word), delta))
         })
     }
 
@@ -174,10 +178,10 @@ impl StateChangeSink for BlockStateAccumulator {
 
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
         let account_created =
-            self.accounts.get(&change.address).is_some_and(|account| account.original.is_none());
-        let storage_replaced = self.storage_wipes.contains(&change.address) || account_created;
-        let slots = self.storage.entry(change.address).or_default();
-        match slots.entry(change.key) {
+            self.accounts.get(&change.account).is_some_and(|account| account.original.is_none());
+        let storage_replaced = self.storage_wipes.contains(&change.account) || account_created;
+        let slots = self.storage.entry(change.account).or_default();
+        match slots.entry(change.word) {
             hash_map::Entry::Occupied(mut entry) => {
                 let delta = entry.get_mut();
                 delta.set_current(change.current);
@@ -197,7 +201,7 @@ impl StateChangeSink for BlockStateAccumulator {
             }
         }
         if slots.is_empty() {
-            self.storage.remove(&change.address);
+            self.storage.remove(&change.account);
         }
         Ok(())
     }
@@ -219,7 +223,7 @@ impl StateChangeSource for BlockStateAccumulator {
 fn visit_block_changes<S: StateChangeSink>(
     accounts: &AddressMap<Tracked<Option<AccountInfo>>>,
     storage_wipes: &[Address],
-    storage: &AddressMap<U256Map<Tracked<Word>>>,
+    storage: &AccountKeyMap<WordIndexMap<Tracked<Word>>>,
     code: &B256Map<Bytecode>,
     sink: &mut S,
 ) -> Result<(), S::Error> {
@@ -236,13 +240,13 @@ fn visit_block_changes<S: StateChangeSink>(
     let mut storage_accounts = storage.iter().collect::<Vec<_>>();
     storage_accounts.sort_unstable_by_key(|entry| *entry.0);
     let mut storage_deltas = Vec::new();
-    for (&address, slots) in storage_accounts {
-        storage_deltas.extend(slots.iter());
+    for (&account, words) in storage_accounts {
+        storage_deltas.extend(words.iter());
         storage_deltas.sort_unstable_by_key(|entry| *entry.0);
-        for (&key, delta) in storage_deltas.drain(..) {
+        for (&word, delta) in storage_deltas.drain(..) {
             sink.storage(StorageChange {
-                address,
-                key,
+                account,
+                word,
                 original: delta.original,
                 current: delta.current,
             })?;
@@ -390,7 +394,7 @@ mod tests {
 
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.key(), key);
+        assert_eq!(storage[0].0.word(), key);
         assert_eq!(storage[0].1.current, Word::from(7));
     }
 
@@ -424,8 +428,8 @@ mod tests {
 
         fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
             self.0.push(Event::Storage {
-                address: change.address,
-                key: change.key,
+                address: change.account,
+                key: change.word,
                 original: change.original,
                 current: change.current,
             });
@@ -567,7 +571,7 @@ mod tests {
 
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.key(), key);
+        assert_eq!(storage[0].0.word(), key);
         assert_eq!(storage[0].1.current, Word::from(5));
     }
 
@@ -594,7 +598,7 @@ mod tests {
         assert!(accumulator.storage_wipes_sorted().is_empty(), "creation subsumes the wipe");
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.key(), key);
+        assert_eq!(storage[0].0.word(), key);
         assert_eq!(storage[0].1.original, Word::ZERO);
         assert_eq!(storage[0].1.current, Word::from(5));
 
@@ -724,7 +728,7 @@ mod tests {
         assert_eq!(accumulator.storage_wipes_sorted(), [d]);
         let storage = accumulator.storage_sorted();
         let storage: Vec<_> =
-            storage.iter().map(|(key, delta)| (key.address(), key.key(), **delta)).collect();
+            storage.iter().map(|(key, delta)| (key.account(), key.word(), **delta)).collect();
         assert_eq!(
             storage,
             [
@@ -771,8 +775,8 @@ mod tests {
 
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.address(), storage_address);
-        assert_eq!(storage[0].0.key(), key);
+        assert_eq!(storage[0].0.account(), storage_address);
+        assert_eq!(storage[0].0.word(), key);
         assert_eq!(storage[0].1.original, Word::from(3));
         assert_eq!(storage[0].1.current, Word::from(4));
     }

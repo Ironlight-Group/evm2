@@ -28,15 +28,15 @@ mod bundle_state;
 pub use bundle_state::{BundleBuilder, BundleRetention, BundleState, OriginalValuesKnown};
 
 mod changes;
-pub use changes::{
-    PlainStateReverts, PlainStorageChangeset, PlainStorageRevert, StateChangeset, StorageRevert,
-};
+pub use changes::{PlainStateReverts, PlainStorageChangeset, PlainStorageRevert, StateChangeset};
 
 mod plain_account;
-pub use plain_account::{PlainAccount, PlainStorage, StorageSlot, StorageWithOriginalValues};
+pub use plain_account::{
+    BundleStorage, PlainAccount, PlainStorage, StorageSlot, StorageWithOriginalValues,
+};
 
 mod reverts;
-pub use reverts::{AccountInfoRevert, AccountRevert, RevertToSlot, Reverts};
+pub use reverts::{AccountInfoRevert, AccountRevert, BlockReverts, Reverts};
 
 mod transition_account;
 pub use transition_account::TransitionAccount;

@@ -1,4 +1,4 @@
-use super::TransitionAccount;
+use super::{BundleStorage, TransitionAccount};
 use alloy_primitives::{
     Address,
     map::{AddressMap, HashMap},
@@ -9,6 +9,8 @@ use alloy_primitives::{
 pub struct TransitionState {
     /// Block state account with account state
     pub transitions: AddressMap<TransitionAccount>,
+    /// Storage words the block changed, each with its value before and after the block.
+    pub storage: BundleStorage,
 }
 
 impl TransitionState {
@@ -16,7 +18,7 @@ impl TransitionState {
     pub fn single(address: Address, transition: TransitionAccount) -> Self {
         let mut transitions = HashMap::default();
         transitions.insert(address, transition);
-        TransitionState { transitions }
+        TransitionState { transitions, storage: BundleStorage::default() }
     }
 
     /// Take the contents of this [`TransitionState`] and replace it with an
@@ -30,5 +32,6 @@ impl TransitionState {
     /// Clear the transition state.
     pub fn clear(&mut self) {
         self.transitions.clear();
+        self.storage.clear();
     }
 }

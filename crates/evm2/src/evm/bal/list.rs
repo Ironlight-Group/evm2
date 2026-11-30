@@ -135,11 +135,11 @@ impl StateChangeSink for BalWriter<'_> {
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
         self.bal
             .accounts
-            .entry(change.address)
+            .entry(change.account)
             .or_default()
             .storage
             .storage
-            .entry(change.key)
+            .entry(change.word)
             .or_default()
             .update(self.index, &change.original, change.current);
         Ok(())

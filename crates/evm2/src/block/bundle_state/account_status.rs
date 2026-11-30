@@ -44,26 +44,11 @@ impl AccountStatus {
     }
 
     /// Account was destroyed by calling SELFDESTRUCT.
-    /// This means that full account and storage are inside memory.
     pub const fn was_destroyed(&self) -> bool {
         matches!(self, Self::Destroyed | Self::DestroyedChanged | Self::DestroyedAgain)
     }
 
-    /// This means storage is known, it can be newly created or storage got destroyed.
-    pub const fn is_storage_known(&self) -> bool {
-        matches!(
-            self,
-            Self::LoadedNotExisting
-                | Self::InMemoryChange
-                | Self::Destroyed
-                | Self::DestroyedChanged
-                | Self::DestroyedAgain
-        )
-    }
-
     /// Account is modified but not destroyed.
-    /// This means that some storage values can be found in both
-    /// memory and database.
     pub const fn is_modified_and_not_destroyed(&self) -> bool {
         matches!(self, Self::Changed | Self::InMemoryChange)
     }
@@ -189,16 +174,6 @@ mod test {
         assert!(!AccountStatus::Destroyed.is_not_modified());
         assert!(!AccountStatus::DestroyedChanged.is_not_modified());
         assert!(!AccountStatus::DestroyedAgain.is_not_modified());
-
-        // We know full storage
-        assert!(!AccountStatus::LoadedEmptyEIP161.is_storage_known());
-        assert!(AccountStatus::LoadedNotExisting.is_storage_known());
-        assert!(AccountStatus::InMemoryChange.is_storage_known());
-        assert!(AccountStatus::Destroyed.is_storage_known());
-        assert!(AccountStatus::DestroyedChanged.is_storage_known());
-        assert!(AccountStatus::DestroyedAgain.is_storage_known());
-        assert!(!AccountStatus::Loaded.is_storage_known());
-        assert!(!AccountStatus::Changed.is_storage_known());
 
         // Account was destroyed
         assert!(!AccountStatus::LoadedEmptyEIP161.was_destroyed());

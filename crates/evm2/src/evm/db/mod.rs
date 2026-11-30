@@ -1,7 +1,12 @@
 //! Database helpers for the EVM state overlay.
 
 use super::{NonStaticAny, state::AccountInfo};
-use crate::{DatabaseError, bytecode::Bytecode, interpreter::Word};
+use crate::{
+    DatabaseError,
+    bytecode::Bytecode,
+    interpreter::Word,
+    storage_key::{AccountKey, WordIndex},
+};
 use alloc::{boxed::Box, string::ToString};
 use alloy_primitives::{Address, B256, keccak256};
 use auto_impl::auto_impl;
@@ -31,8 +36,8 @@ pub trait Database: NonStaticAny {
     /// Loads bytecode by code hash.
     fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error>;
 
-    /// Loads a persistent storage slot.
-    fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error>;
+    /// Loads the storage word `word` of `account`.
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> Result<Word, Self::Error>;
 
     /// Loads a historical block hash.
     ///
@@ -98,8 +103,8 @@ impl<T: Database> DynDatabase for Db<T> {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        self.db.get_storage(address, key).map_err(|err| {
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
+        self.db.get_storage(account, word).map_err(|err| {
             let fatal = T::is_fatal(&err);
             DatabaseError::new(err, fatal)
         })
@@ -123,8 +128,8 @@ pub trait DynDatabase: NonStaticAny {
     /// Loads bytecode by code hash.
     fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode>;
 
-    /// Loads a persistent storage slot.
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word>;
+    /// Loads the storage word `word` of `account`.
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word>;
 
     /// Loads a historical block hash.
     ///
@@ -153,8 +158,8 @@ pub trait DatabaseRef: NonStaticAny {
     /// Loads bytecode by code hash.
     fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, Self::Error>;
 
-    /// Loads a persistent storage slot.
-    fn get_storage(&self, address: &Address, key: &Word) -> Result<Word, Self::Error>;
+    /// Loads the storage word `word` of `account`.
+    fn get_storage(&self, account: &AccountKey, word: &WordIndex) -> Result<Word, Self::Error>;
 
     /// Loads a historical block hash.
     ///
@@ -220,8 +225,8 @@ impl<T: DatabaseRef> DynDatabaseRef for DbRef<T> {
     }
 
     #[inline]
-    fn get_storage(&self, address: &Address, key: &Word) -> DbResult<Word> {
-        self.db.get_storage(address, key).map_err(|err| {
+    fn get_storage(&self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
+        self.db.get_storage(account, word).map_err(|err| {
             let fatal = T::is_fatal(&err);
             DatabaseError::new(err, fatal)
         })
@@ -248,8 +253,8 @@ impl<T: DatabaseRef> DynDatabase for DbRef<T> {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        DynDatabaseRef::get_storage(self, address, key)
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
+        DynDatabaseRef::get_storage(self, account, word)
     }
 
     #[inline]
@@ -269,8 +274,8 @@ pub trait DynDatabaseRef: NonStaticAny {
     /// Loads bytecode by code hash.
     fn get_code_by_hash(&self, code_hash: &B256) -> DbResult<Bytecode>;
 
-    /// Loads a persistent storage slot.
-    fn get_storage(&self, address: &Address, key: &Word) -> DbResult<Word>;
+    /// Loads the storage word `word` of `account`.
+    fn get_storage(&self, account: &AccountKey, word: &WordIndex) -> DbResult<Word>;
 
     /// Loads a historical block hash.
     ///
@@ -297,8 +302,8 @@ impl<T: Database + DatabaseRef> DatabaseRef for Db<T> {
     }
 
     #[inline]
-    fn get_storage(&self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
-        self.inner().get_storage(address, key)
+    fn get_storage(&self, account: &AccountKey, word: &WordIndex) -> Result<Word, Self::Error> {
+        self.inner().get_storage(account, word)
     }
 
     #[inline]
@@ -391,7 +396,7 @@ impl<D> DbStats<D> {
     }
 
     #[inline]
-    fn record_storage_load(&mut self, address: &Address) {
+    fn record_storage_load(&mut self, address: &AccountKey) {
         self.counts.get_storage += 1;
         if self.last_storage_address.as_ref() == Some(address) {
             self.counts.get_storage_same_address_repeats += 1;
@@ -419,9 +424,9 @@ impl<D: DynDatabase> DynDatabase for DbStats<D> {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        self.record_storage_load(address);
-        self.db.get_storage(address, key)
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
+        self.record_storage_load(account);
+        self.db.get_storage(account, word)
     }
 
     #[inline]
@@ -486,7 +491,11 @@ impl Database for EmptyDB {
     }
 
     #[inline]
-    fn get_storage(&mut self, _address: &Address, _key: &Word) -> Result<Word, Self::Error> {
+    fn get_storage(
+        &mut self,
+        _account: &AccountKey,
+        _word: &WordIndex,
+    ) -> Result<Word, Self::Error> {
         Ok(Word::ZERO)
     }
 
@@ -508,8 +517,8 @@ impl DynDatabase for EmptyDB {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        Db::new(*self).get_storage(address, key)
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
+        Db::new(*self).get_storage(account, word)
     }
 
     #[inline]

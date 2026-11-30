@@ -1,4 +1,4 @@
-use super::{AccountRevert, AccountStatus, BundleAccount, StorageWithOriginalValues};
+use super::{AccountRevert, AccountStatus, BundleAccount};
 use crate::{bytecode::Bytecode, evm::AccountInfo};
 use alloy_primitives::{B256, U256};
 
@@ -8,7 +8,7 @@ use alloy_primitives::{B256, U256};
 /// It is used when block state gets merged to bundle state to
 /// create needed Reverts.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct TransitionAccount<S = StorageWithOriginalValues> {
+pub struct TransitionAccount {
     /// Account information, if account exists.
     pub info: Option<AccountInfo>,
     /// Current account status.
@@ -19,26 +19,16 @@ pub struct TransitionAccount<S = StorageWithOriginalValues> {
     pub previous_info: Option<AccountInfo>,
     /// Mostly needed when previous status Loaded/LoadedEmpty.
     pub previous_status: AccountStatus,
-    /// Storage contains both old and new account
-    pub storage: S,
-    /// If there is transition that clears the storage we should mark it here and
-    /// delete all storages in BundleState. This flag is needed if we have transition
-    /// between Destroyed states from DestroyedChanged-> DestroyedAgain-> DestroyedChanged
-    /// in the end transition that we would have would be `DestroyedChanged->DestroyedChanged`
-    /// and with only that info we couldn't decide what to do.
-    pub storage_was_destroyed: bool,
 }
 
 impl TransitionAccount {
     /// Create new LoadedEmpty account.
-    pub fn new_empty_eip161(storage: StorageWithOriginalValues) -> Self {
+    pub fn new_empty_eip161() -> Self {
         Self {
             info: Some(AccountInfo::default()),
             status: AccountStatus::InMemoryChange,
             previous_info: None,
             previous_status: AccountStatus::LoadedNotExisting,
-            storage,
-            storage_was_destroyed: false,
         }
     }
 
@@ -76,7 +66,6 @@ impl TransitionAccount {
         BundleAccount {
             info: self.info.clone(),
             original_info: self.previous_info.clone(),
-            storage: self.storage.clone(),
             status: self.status,
         }
     }
@@ -86,27 +75,7 @@ impl TransitionAccount {
         BundleAccount {
             info: self.previous_info.clone(),
             original_info: self.previous_info.clone(),
-            storage: StorageWithOriginalValues::default(),
             status: self.previous_status,
-        }
-    }
-}
-
-impl<S> TransitionAccount<S> {
-    /// Map the storage of the transition account.
-    pub fn map_storage<F, N>(self, f: F) -> TransitionAccount<N>
-    where
-        F: FnOnce(S) -> N,
-    {
-        let Self { info, status, previous_info, previous_status, storage, storage_was_destroyed } =
-            self;
-        TransitionAccount {
-            info,
-            status,
-            previous_info,
-            previous_status,
-            storage: f(storage),
-            storage_was_destroyed,
         }
     }
 }

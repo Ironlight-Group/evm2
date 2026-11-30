@@ -1,7 +1,11 @@
 //! Borrowed state-change streaming traits and adapters.
 
 use super::{AccountInfo, StorageOverlay};
-use crate::{bytecode::Bytecode, interpreter::Word};
+use crate::{
+    bytecode::Bytecode,
+    interpreter::Word,
+    storage_key::{AccountKey, WordIndex, account_key, word_index},
+};
 use alloy_primitives::{Address, B256};
 use auto_impl::auto_impl;
 use core::convert::Infallible;
@@ -84,8 +88,8 @@ impl<'a> AccountChanges<'a> {
             let value = &slot.value;
             if slot.is_changed(storage.wiped) {
                 sink.storage(StorageChange {
-                    address,
-                    key,
+                    account: account_key(&address),
+                    word: word_index(&key),
                     original: value.original,
                     current: value.current,
                 })?;
@@ -110,10 +114,10 @@ impl<'a> AccountChanges<'a> {
 /// Storage slot change passed to [`StateChangeSink`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageChange {
-    /// Account address.
-    pub address: Address,
-    /// Storage slot key.
-    pub key: Word,
+    /// Owner of the storage.
+    pub account: AccountKey,
+    /// Index of the changed word.
+    pub word: WordIndex,
     /// Slot value at the start of the source's aggregation boundary.
     pub original: Word,
     /// Slot value after the change.

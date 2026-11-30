@@ -239,7 +239,7 @@ impl StateChangeSink for CanonicalState {
 
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
         if !change.current.is_zero() {
-            self.storage.insert((change.address, change.key), change.current);
+            self.storage.insert((change.account, change.word), change.current);
         }
         Ok(())
     }

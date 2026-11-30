@@ -9,6 +9,7 @@ use crate::{
     bytecode::Bytecode,
     evm::{AccountInfo, DbResult, DynDatabase, NonStaticAny},
     interpreter::Word,
+    storage_key::{AccountKey, WordIndex},
 };
 use alloy_primitives::{Address, B256};
 use core::{fmt, future::Future, marker::PhantomData, pin::Pin, ptr::NonNull, task::Poll};
@@ -433,8 +434,8 @@ pub trait AsyncDatabase: NonStaticAny {
     /// Loads a persistent storage slot.
     fn get_storage(
         &mut self,
-        address: Address,
-        key: Word,
+        account: AccountKey,
+        word: WordIndex,
     ) -> impl Future<Output = Result<Word, Self::Error>> + Send + '_;
 
     /// Loads a historical block hash.
@@ -506,10 +507,10 @@ impl<D: AsyncDatabase> DynDatabase for AsyncDb<D> {
     }
 
     #[inline]
-    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
+    fn get_storage(&mut self, account: &AccountKey, word: &WordIndex) -> DbResult<Word> {
         let result = {
             let Self { db, .. } = self;
-            block_on_current_result(db.get_storage(*address, *key))
+            block_on_current_result(db.get_storage(*account, *word))
         };
         self.database_result(result)
     }

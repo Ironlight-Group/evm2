@@ -1,17 +1,21 @@
 use super::{
-    AccountRevert, AccountStatus, BundleAccount, PlainStateReverts, RevertToSlot, StorageSlot,
-    TransitionState,
+    AccountRevert, AccountStatus, BlockReverts, BundleAccount, BundleStorage, PlainStateReverts,
+    StorageSlot, StorageWithOriginalValues, TransitionState,
     changes::{PlainStorageChangeset, StateChangeset},
     reverts::{AccountInfoRevert, Reverts},
 };
-use crate::{bytecode::Bytecode, evm::AccountInfo};
+use crate::{
+    bytecode::Bytecode,
+    evm::AccountInfo,
+    storage_key::{AccountKey, AccountKeyMap, WordIndex, WordIndexMap},
+};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY, U256,
-    map::{AddressMap, AddressSet, B256Map, HashMap, U256Map, hash_map::Entry},
+    map::{AddressMap, AddressSet, B256Map, HashMap, hash_map::Entry},
 };
 use core::{mem, ops::RangeInclusive};
 
@@ -21,12 +25,12 @@ pub struct BundleBuilder {
     states: AddressSet,
     state_original: AddressMap<AccountInfo>,
     state_present: AddressMap<AccountInfo>,
-    state_storage: AddressMap<U256Map<(U256, U256)>>,
+    state_storage: AccountKeyMap<WordIndexMap<(U256, U256)>>,
 
     reverts: BTreeSet<(u64, Address)>,
     revert_range: RangeInclusive<u64>,
     revert_account: HashMap<(u64, Address), Option<Option<AccountInfo>>>,
-    revert_storage: HashMap<(u64, Address), Vec<(U256, U256)>>,
+    revert_storage: HashMap<(u64, AccountKey), Vec<(WordIndex, U256)>>,
 
     contracts: B256Map<Bytecode>,
 }
@@ -59,7 +63,7 @@ impl Default for BundleBuilder {
             states: AddressSet::default(),
             state_original: AddressMap::default(),
             state_present: AddressMap::default(),
-            state_storage: AddressMap::default(),
+            state_storage: AccountKeyMap::default(),
             reverts: BTreeSet::new(),
             revert_range: 0..=0,
             revert_account: HashMap::default(),
@@ -113,8 +117,12 @@ impl BundleBuilder {
     }
 
     /// Collects storage info of BundleState state.
-    pub fn state_storage(mut self, address: Address, storage: U256Map<(U256, U256)>) -> Self {
-        self.set_state_storage(address, storage);
+    pub fn state_storage(
+        mut self,
+        account: AccountKey,
+        storage: WordIndexMap<(U256, U256)>,
+    ) -> Self {
+        self.set_state_storage(account, storage);
         self
     }
 
@@ -148,10 +156,10 @@ impl BundleBuilder {
     pub fn revert_storage(
         mut self,
         block_number: u64,
-        address: Address,
-        storage: Vec<(U256, U256)>,
+        account: AccountKey,
+        storage: Vec<(WordIndex, U256)>,
     ) -> Self {
-        self.set_revert_storage(block_number, address, storage);
+        self.set_revert_storage(block_number, account, storage);
         self
     }
 
@@ -192,11 +200,10 @@ impl BundleBuilder {
     /// Sets storage info of BundleState state.
     pub fn set_state_storage(
         &mut self,
-        address: Address,
-        storage: U256Map<(U256, U256)>,
+        account: AccountKey,
+        storage: WordIndexMap<(U256, U256)>,
     ) -> &mut Self {
-        self.states.insert(address);
-        self.state_storage.insert(address, storage);
+        self.state_storage.insert(account, storage);
         self
     }
 
@@ -222,11 +229,10 @@ impl BundleBuilder {
     pub fn set_revert_storage(
         &mut self,
         block_number: u64,
-        address: Address,
-        storage: Vec<(U256, U256)>,
+        account: AccountKey,
+        storage: Vec<(WordIndex, U256)>,
     ) -> &mut Self {
-        self.reverts.insert((block_number, address));
-        self.revert_storage.insert((block_number, address), storage);
+        self.revert_storage.insert((block_number, account), storage);
         self
     }
 
@@ -238,35 +244,27 @@ impl BundleBuilder {
 
     /// Creates `BundleState` instance based on collected information.
     pub fn build(mut self) -> BundleState {
-        let mut state_size = 0;
         let state = self
             .states
             .into_iter()
             .map(|address| {
-                let storage = self
-                    .state_storage
-                    .remove(&address)
-                    .map(|s| {
-                        s.into_iter()
-                            .map(|(k, (o_val, p_val))| (k, StorageSlot::new_changed(o_val, p_val)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let bundle_account = BundleAccount::new(
                     self.state_original.remove(&address),
                     self.state_present.remove(&address),
-                    storage,
                     AccountStatus::Changed,
                 );
-                state_size += bundle_account.size_hint();
                 (address, bundle_account)
             })
-            .collect();
+            .collect::<AddressMap<_>>();
+        let storage = self
+            .state_storage
+            .into_iter()
+            .map(|(account, words)| (account, changed_words(words)))
+            .collect::<BundleStorage>();
 
-        let mut reverts_size = 0;
         let mut reverts_map = BTreeMap::new();
         for block_number in self.revert_range {
-            reverts_map.insert(block_number, Vec::new());
+            reverts_map.insert(block_number, BlockReverts::default());
         }
         self.reverts.into_iter().for_each(|(block_number, address)| {
             let account =
@@ -275,30 +273,25 @@ impl BundleBuilder {
                     Some(None) => AccountInfoRevert::DeleteIt,
                     None => AccountInfoRevert::DoNothing,
                 };
-            let storage = self
-                .revert_storage
-                .remove(&(block_number, address))
-                .map(|s| s.into_iter().map(|(k, v)| (k, RevertToSlot::Some(v))).collect())
-                .unwrap_or_default();
-            let account_revert = AccountRevert {
-                account,
-                storage,
-                previous_status: AccountStatus::Changed,
-                wipe_storage: false,
-            };
-
-            if let Some(vec) = reverts_map.get_mut(&block_number) {
-                reverts_size += account_revert.size_hint();
-                vec.push((address, account_revert));
+            let account_revert = AccountRevert { account, previous_status: AccountStatus::Changed };
+            if let Some(block) = reverts_map.get_mut(&block_number) {
+                block.accounts.push((address, account_revert));
             }
         });
+        for ((block_number, account), words) in self.revert_storage {
+            if let Some(block) = reverts_map.get_mut(&block_number) {
+                block.storage.entry(account).or_default().extend(words);
+            }
+        }
 
+        let reverts = Reverts::new(reverts_map.into_values().collect());
         BundleState {
+            state_size: state.len() + storage_len(&storage),
+            reverts_size: reverts.iter().map(BlockReverts::size_hint).sum(),
             state,
+            storage,
             contracts: self.contracts,
-            reverts: Reverts::new(reverts_map.into_values().collect()),
-            state_size,
-            reverts_size,
+            reverts,
         }
     }
 
@@ -323,7 +316,9 @@ impl BundleBuilder {
     }
 
     /// Mutable getter for `state_storage` field
-    pub const fn get_state_storage_mut(&mut self) -> &mut AddressMap<U256Map<(U256, U256)>> {
+    pub const fn get_state_storage_mut(
+        &mut self,
+    ) -> &mut AccountKeyMap<WordIndexMap<(U256, U256)>> {
         &mut self.state_storage
     }
 
@@ -347,7 +342,7 @@ impl BundleBuilder {
     /// Mutable getter for `revert_storage` field
     pub const fn get_revert_storage_mut(
         &mut self,
-    ) -> &mut HashMap<(u64, Address), Vec<(U256, U256)>> {
+    ) -> &mut HashMap<(u64, AccountKey), Vec<(WordIndex, U256)>> {
         &mut self.revert_storage
     }
 
@@ -375,7 +370,7 @@ impl BundleRetention {
 
 /// Bundle state contain only values that got changed
 ///
-/// For every account it contains both original and present state.
+/// For every account and storage word it contains both original and present state.
 ///
 /// This is needed to decide if there were any changes to the account.
 ///
@@ -387,6 +382,11 @@ impl BundleRetention {
 pub struct BundleState {
     /// Account state
     pub state: AddressMap<BundleAccount>,
+    /// Storage of every account, keyed by account, then word.
+    ///
+    /// Storage carries no status. Destroying or creating an account leaves its words as they
+    /// are, so a word absent from this map is read from the database.
+    pub storage: BundleStorage,
     /// All created contracts in this block.
     pub contracts: B256Map<Bytecode>,
     /// Changes to revert
@@ -408,75 +408,63 @@ impl BundleState {
     }
 
     /// Creates it with new and old values of both Storage and AccountInfo.
+    ///
+    /// Each block of `reverts` is its account reverts and its storage reverts.
     pub fn new(
-        state: impl IntoIterator<
-            Item = (Address, Option<AccountInfo>, Option<AccountInfo>, HashMap<U256, (U256, U256)>),
+        state: impl IntoIterator<Item = (Address, Option<AccountInfo>, Option<AccountInfo>)>,
+        storage: impl IntoIterator<
+            Item = (AccountKey, impl IntoIterator<Item = (WordIndex, (U256, U256))>),
         >,
         reverts: impl IntoIterator<
-            Item = impl IntoIterator<
-                Item = (
-                    Address,
-                    Option<Option<AccountInfo>>,
-                    impl IntoIterator<Item = (U256, U256)>,
-                ),
-            >,
+            Item = (
+                impl IntoIterator<Item = (Address, Option<Option<AccountInfo>>)>,
+                impl IntoIterator<Item = (AccountKey, impl IntoIterator<Item = (WordIndex, U256)>)>,
+            ),
         >,
         contracts: impl IntoIterator<Item = (B256, Bytecode)>,
     ) -> Self {
-        // Create state from iterator.
-        let mut state_size = 0;
         let state = state
             .into_iter()
-            .map(|(address, original, present, storage)| {
-                let account = BundleAccount::new(
-                    original,
-                    present,
-                    storage
-                        .into_iter()
-                        .map(|(k, (o_val, p_val))| (k, StorageSlot::new_changed(o_val, p_val)))
-                        .collect(),
-                    AccountStatus::Changed,
-                );
-                state_size += account.size_hint();
-                (address, account)
+            .map(|(address, original, present)| {
+                (address, BundleAccount::new(original, present, AccountStatus::Changed))
             })
-            .collect();
+            .collect::<AddressMap<_>>();
+        let storage = storage
+            .into_iter()
+            .map(|(account, words)| (account, changed_words(words)))
+            .collect::<BundleStorage>();
 
-        // Create reverts from iterator.
-        let mut reverts_size = 0;
         let reverts = reverts
             .into_iter()
-            .map(|block_reverts| {
-                block_reverts
+            .map(|(accounts, storage)| BlockReverts {
+                accounts: accounts
                     .into_iter()
-                    .map(|(address, account, storage)| {
+                    .map(|(address, account)| {
                         let account = match account {
                             Some(Some(account)) => AccountInfoRevert::RevertTo(account),
                             Some(None) => AccountInfoRevert::DeleteIt,
                             None => AccountInfoRevert::DoNothing,
                         };
-                        let revert = AccountRevert {
-                            account,
-                            storage: storage
-                                .into_iter()
-                                .map(|(k, v)| (k, RevertToSlot::Some(v)))
-                                .collect(),
-                            previous_status: AccountStatus::Changed,
-                            wipe_storage: false,
-                        };
-                        reverts_size += revert.size_hint();
-                        (address, revert)
+                        (
+                            address,
+                            AccountRevert { account, previous_status: AccountStatus::Changed },
+                        )
                     })
-                    .collect::<Vec<_>>()
+                    .collect(),
+                storage: storage
+                    .into_iter()
+                    .map(|(account, words)| (account, words.into_iter().collect()))
+                    .collect(),
             })
             .collect::<Vec<_>>();
 
         Self {
+            state_size: state.len() + storage_len(&storage),
+            reverts_size: reverts.iter().map(BlockReverts::size_hint).sum(),
             state,
+            storage,
             contracts: contracts.into_iter().collect(),
             reverts: Reverts::new(reverts),
-            state_size,
-            reverts_size,
         }
     }
 
@@ -493,9 +481,9 @@ impl BundleState {
         &self.state
     }
 
-    /// Checks whether bundle state is empty.
+    /// Checks whether bundle state changes no account and no storage.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.state.is_empty() && self.storage.is_empty()
     }
 
     /// Return number of changed accounts.
@@ -515,9 +503,10 @@ impl BundleState {
 
     /// Gets storage value from state.
     ///
-    /// Returns `None` if the account is not present in the bundle state or the slot is not known.
-    pub fn storage(&self, address: &Address, storage_key: U256) -> Option<U256> {
-        self.account(address).and_then(|account| account.storage_slot(storage_key))
+    /// Returns `None` if the bundle does not hold the word, whatever the status of its account.
+    /// The caller then reads the database.
+    pub fn storage(&self, account: &AccountKey, word: &WordIndex) -> Option<U256> {
+        self.storage.get(account)?.get(word).map(StorageSlot::present_value)
     }
 
     /// Consumes [`TransitionState`] by applying the changes and creating the
@@ -531,33 +520,28 @@ impl BundleState {
         retention: BundleRetention,
     ) {
         let include_reverts = retention.includes_reverts();
+        let TransitionState { transitions, storage } = transitions;
         // Pessimistically pre-allocate assuming _all_ accounts changed.
-        let reverts_capacity = if include_reverts { transitions.transitions.len() } else { 0 };
-        let mut reverts = Vec::with_capacity(reverts_capacity);
+        let mut reverts = BlockReverts::default();
+        if include_reverts {
+            reverts.accounts.reserve(transitions.len());
+        }
 
-        self.state.reserve(transitions.transitions.len());
-        for (address, transition) in transitions.transitions.into_iter() {
+        self.state.reserve(transitions.len());
+        for (address, transition) in transitions {
             // Add new contract if it was created/changed.
             if let Some((hash, new_bytecode)) = transition.has_new_contract() {
                 self.contracts.insert(hash, new_bytecode.clone());
             }
             // Update state and create revert.
             let revert = match self.state.entry(address) {
-                Entry::Occupied(mut entry) => {
-                    let entry = entry.get_mut();
-                    self.state_size -= entry.size_hint();
-                    // Update and create revert if it is present
-                    let revert = entry.update_and_create_revert(transition);
-                    // Update the state size
-                    self.state_size += entry.size_hint();
-                    revert
-                }
+                Entry::Occupied(mut entry) => entry.get_mut().update_and_create_revert(transition),
                 Entry::Vacant(entry) => {
                     // Make revert from transition account
                     let present_bundle = transition.present_bundle_account();
                     let revert = transition.create_revert();
                     if revert.is_some() {
-                        self.state_size += present_bundle.size_hint();
+                        self.state_size += 1;
                         entry.insert(present_bundle);
                     }
                     revert
@@ -566,11 +550,38 @@ impl BundleState {
 
             // Append revert if present.
             if let Some(revert) = revert.filter(|_| include_reverts) {
-                self.reverts_size += revert.size_hint();
-                reverts.push((address, revert));
+                reverts.accounts.push((address, revert));
             }
         }
 
+        for (account, words) in storage {
+            let present = self.storage.entry(account).or_default();
+            present.reserve(words.len());
+            let mut previous = WordIndexMap::default();
+            for (word, slot) in words {
+                if include_reverts && slot.is_changed() {
+                    previous.insert(word, slot.original_value());
+                }
+                // Keeps the original value the bundle already has.
+                match present.entry(word) {
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().present_value = slot.present_value()
+                    }
+                    Entry::Vacant(entry) => {
+                        self.state_size += 1;
+                        entry.insert(slot);
+                    }
+                }
+            }
+            if present.is_empty() {
+                self.storage.remove(&account);
+            }
+            if !previous.is_empty() {
+                reverts.storage.insert(account, previous);
+            }
+        }
+
+        self.reverts_size += reverts.size_hint();
         self.reverts.push(reverts);
     }
 
@@ -578,49 +589,27 @@ impl BundleState {
     /// it.
     pub fn to_plain_state(&self, is_value_known: OriginalValuesKnown) -> StateChangeset {
         // Pessimistically pre-allocate assuming _all_ accounts changed.
-        let state_len = self.state.len();
-        let mut accounts = Vec::with_capacity(state_len);
-        let mut storage = Vec::with_capacity(state_len);
+        let mut accounts = Vec::with_capacity(self.state.len());
+        let mut storage = Vec::with_capacity(self.storage.len());
 
         for (address, account) in &self.state {
             // Append account info if it is changed.
-            let was_destroyed = account.was_destroyed();
             if is_value_known.is_not_known() || account.is_info_changed() {
                 let info =
                     account.info.as_ref().map(|info| AccountInfo { code: None, ..info.clone() });
                 accounts.push((*address, info));
             }
+        }
 
-            // Append storage changes
-
-            // Note: Assumption is that revert is going to remove whole plain storage from
-            // database so we can check if plain state was wiped or not.
-            let mut account_storage_changed = Vec::with_capacity(account.storage.len());
-
-            for (&key, &slot) in account.storage.iter() {
-                // If storage was destroyed that means that storage was wiped.
-                // In that case we need to check if present storage value is different then ZERO.
-                let destroyed_and_not_zero = was_destroyed && !slot.present_value().is_zero();
-
-                // If account is not destroyed check if original values was changed,
-                // so we can update it.
-                let not_destroyed_and_changed = !was_destroyed && slot.is_changed();
-
-                if is_value_known.is_not_known()
-                    || destroyed_and_not_zero
-                    || not_destroyed_and_changed
-                {
-                    account_storage_changed.push((key, slot.present_value()));
-                }
-            }
-
-            if !account_storage_changed.is_empty() || was_destroyed {
-                // Append storage changes to account.
-                storage.push(PlainStorageChangeset {
-                    address: *address,
-                    wipe_storage: was_destroyed,
-                    storage: account_storage_changed,
-                });
+        // Storage has no status, so a destroyed account emits its changed words like any other.
+        for (account, words) in &self.storage {
+            let changed = words
+                .iter()
+                .filter(|(_, slot)| is_value_known.is_not_known() || slot.is_changed())
+                .map(|(word, slot)| (*word, slot.present_value()))
+                .collect::<Vec<_>>();
+            if !changed.is_empty() {
+                storage.push(PlainStorageChangeset { account: *account, storage: changed });
             }
         }
 
@@ -653,59 +642,50 @@ impl BundleState {
         self.to_plain_state_and_reverts(is_value_known)
     }
 
-    /// Extends the bundle with other state.
-    ///
-    /// Updates the `other` state only if `other` is not flagged as destroyed.
+    /// Extends the accounts of the bundle with other accounts.
     pub fn extend_state(&mut self, other_state: AddressMap<BundleAccount>) {
         self.state.reserve(other_state.len());
         for (address, other_account) in other_state {
             match self.state.entry(address) {
                 Entry::Occupied(mut entry) => {
                     let this = entry.get_mut();
-                    self.state_size -= this.size_hint();
-
-                    // If other was destroyed. replace `this` storage with
-                    // the `other one.
-                    if other_account.was_destroyed() {
-                        this.storage = other_account.storage;
-                    } else {
-                        // Otherwise extend this storage with other
-                        this.storage.reserve(other_account.storage.len());
-                        for (key, storage_slot) in other_account.storage {
-                            // Update present value or insert storage slot.
-                            this.storage.entry(key).or_insert(storage_slot).present_value =
-                                storage_slot.present_value();
-                        }
-                    }
                     this.info = other_account.info;
                     this.status.transition(other_account.status);
-
-                    // Update the state size
-                    self.state_size += this.size_hint();
                 }
                 Entry::Vacant(entry) => {
                     // Just insert if empty
-                    self.state_size += other_account.size_hint();
+                    self.state_size += 1;
                     entry.insert(other_account);
                 }
             }
         }
     }
+
+    /// Extends the storage of the bundle with other storage, keeping the original values this
+    /// bundle already has.
+    pub fn extend_storage(&mut self, other_storage: BundleStorage) {
+        self.storage.reserve(other_storage.len());
+        for (account, other_words) in other_storage {
+            let words = self.storage.entry(account).or_default();
+            words.reserve(other_words.len());
+            for (word, slot) in other_words {
+                match words.entry(word) {
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().present_value = slot.present_value()
+                    }
+                    Entry::Vacant(entry) => {
+                        self.state_size += 1;
+                        entry.insert(slot);
+                    }
+                }
+            }
+        }
+    }
+
     /// Extends the state with state that is build on top of it.
-    ///
-    /// If storage was wiped in `other` state, copy `this` plain state
-    /// and put it inside `other` revert (if there is no duplicates of course).
-    ///
-    /// If `this` and `other` accounts were both destroyed invalidate second
-    /// wipe flag (from `other`).
-    ///
-    /// As wiping from database should be done only once
-    /// and we already transferred all potentially missing storages to the `other` revert.
     pub fn extend(&mut self, mut other: Self) {
-        // Iterate over reverts and if its storage is wiped try to add previous bundle
-        // state as there is potential missing slots.
         let mut seen = AddressSet::default();
-        for (address, revert) in other.reverts.iter_mut().flatten() {
+        for (address, revert) in other.reverts.iter_mut().flat_map(|block| &mut block.accounts) {
             // `other` was built on a fresh bundle, so its first revert for an account records the
             // account as freshly loaded. Revert to the status this bundle accumulated instead.
             // Later reverts record statuses local to `other`, so they combine with it.
@@ -718,40 +698,11 @@ impl BundleState {
                     revert.previous_status = status;
                 }
             }
-
-            if revert.wipe_storage {
-                // If there is wipe storage in `other` revert
-                // we need to move storage from present state.
-                if let Some(this_account) = self.state.get_mut(address) {
-                    // As this account was destroyed inside `other` bundle.
-                    // We are fine to wipe/drain this storage and put it inside revert.
-                    // A `Destroyed` slot in `other` means the value before the wipe, which is
-                    // this bundle's present value, not the database value.
-                    for (key, value) in this_account.storage.drain() {
-                        let previous = RevertToSlot::Some(value.present_value());
-                        revert
-                            .storage
-                            .entry(key)
-                            .and_modify(|slot| {
-                                if *slot == RevertToSlot::Destroyed {
-                                    *slot = previous;
-                                }
-                            })
-                            .or_insert(previous);
-                    }
-
-                    // Nullify `other` wipe as primary database wipe is done in `this`.
-                    if this_account.was_destroyed() {
-                        revert.wipe_storage = false;
-                    }
-                }
-            }
-
-            // Increment reverts size for each of the updated reverts.
-            self.reverts_size += revert.size_hint();
         }
+        self.reverts_size += other.reverts.iter().map(BlockReverts::size_hint).sum::<usize>();
         // Extension of state
         self.extend_state(other.state);
+        self.extend_storage(other.storage);
         // Contract can be just extended, when counter is introduced we will take into account that.
         self.contracts.extend(other.contracts);
         // Reverts can be just extended
@@ -765,8 +716,7 @@ impl BundleState {
             return self.take_all_reverts();
         }
         let this = self.reverts.split_off(reverts_to_take);
-        self.reverts_size =
-            this.iter().flatten().fold(0, |acc, (_, revert)| acc + revert.size_hint());
+        self.reverts_size = this.iter().map(BlockReverts::size_hint).sum();
         mem::replace(&mut self.reverts, Reverts::new(this))
     }
 
@@ -783,39 +733,43 @@ impl BundleState {
     /// Returns true if the state was reverted.
     pub fn revert_latest(&mut self) -> bool {
         // Revert the latest recorded state
-        if let Some(reverts) = self.reverts.pop() {
-            for (address, revert_account) in reverts.into_iter() {
-                self.reverts_size -= revert_account.size_hint();
-                match self.state.entry(address) {
-                    Entry::Occupied(mut entry) => {
-                        let account = entry.get_mut();
-                        self.state_size -= account.size_hint();
-                        if account.revert(revert_account) {
-                            entry.remove();
-                        } else {
-                            self.state_size += account.size_hint();
-                        }
+        let Some(reverts) = self.reverts.pop() else { return false };
+        self.reverts_size -= reverts.size_hint();
+        for (address, revert_account) in reverts.accounts {
+            match self.state.entry(address) {
+                Entry::Occupied(mut entry) => {
+                    if entry.get_mut().revert(revert_account) {
+                        self.state_size -= 1;
+                        entry.remove();
                     }
-                    Entry::Vacant(entry) => {
-                        // Create empty account that we will revert on.
-                        // Only place where this account is not existing is if revert is DeleteIt.
-                        let mut account = BundleAccount::new(
-                            None,
-                            None,
-                            HashMap::default(),
-                            AccountStatus::LoadedNotExisting,
-                        );
-                        if !account.revert(revert_account) {
-                            self.state_size += account.size_hint();
-                            entry.insert(account);
-                        }
+                }
+                Entry::Vacant(entry) => {
+                    // Create empty account that we will revert on.
+                    // Only place where this account is not existing is if revert is DeleteIt.
+                    let mut account =
+                        BundleAccount::new(None, None, AccountStatus::LoadedNotExisting);
+                    if !account.revert(revert_account) {
+                        self.state_size += 1;
+                        entry.insert(account);
                     }
                 }
             }
-            return true;
         }
-
-        false
+        for (account, previous) in reverts.storage {
+            let words = self.storage.entry(account).or_default();
+            for (word, value) in previous {
+                // Don't overwrite original values if present
+                // if storage is not present set original value as current value.
+                match words.entry(word) {
+                    Entry::Occupied(mut entry) => entry.get_mut().present_value = value,
+                    Entry::Vacant(entry) => {
+                        self.state_size += 1;
+                        entry.insert(StorageSlot::new(value));
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Reverts the state changes by N transitions back.
@@ -853,10 +807,23 @@ impl BundleState {
     }
 }
 
+fn changed_words(
+    words: impl IntoIterator<Item = (WordIndex, (U256, U256))>,
+) -> StorageWithOriginalValues {
+    words
+        .into_iter()
+        .map(|(word, (original, present))| (word, StorageSlot::new_changed(original, present)))
+        .collect()
+}
+
+fn storage_len(storage: &BundleStorage) -> usize {
+    storage.values().map(StorageWithOriginalValues::len).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::bundle_state::{StorageWithOriginalValues, TransitionAccount};
+    use crate::block::bundle_state::{PlainStorageRevert, TransitionAccount};
     use alloc::vec;
 
     #[test]
@@ -869,10 +836,8 @@ mod tests {
 
         // Have transition from loaded to all other states
 
-        let transition = TransitionAccount {
-            info: Some(acc1),
-            ..TransitionAccount::new_empty_eip161(StorageWithOriginalValues::default())
-        };
+        let transition =
+            TransitionAccount { info: Some(acc1), ..TransitionAccount::new_empty_eip161() };
 
         // Apply first transition
         bundle_state.apply_transitions_and_create_reverts(
@@ -906,22 +871,24 @@ mod tests {
                     account1(),
                     None,
                     Some(AccountInfo { nonce: 1, balance: U256::from(10), ..Default::default() }),
-                    HashMap::from_iter([
-                        (slot1(), (U256::ZERO, U256::from(10))),
-                        (slot2(), (U256::ZERO, U256::from(15))),
-                    ]),
                 ),
                 (
                     account2(),
                     None,
                     Some(AccountInfo { nonce: 1, balance: U256::from(10), ..Default::default() }),
-                    HashMap::default(),
                 ),
             ],
-            vec![vec![
-                (account1(), Some(None), vec![(slot1(), U256::ZERO), (slot2(), U256::ZERO)]),
-                (account2(), Some(None), vec![]),
-            ]],
+            vec![(
+                account1(),
+                vec![
+                    (slot1(), (U256::ZERO, U256::from(10))),
+                    (slot2(), (U256::ZERO, U256::from(15))),
+                ],
+            )],
+            vec![(
+                vec![(account1(), Some(None)), (account2(), Some(None))],
+                vec![(account1(), vec![(slot1(), U256::ZERO), (slot2(), U256::ZERO)])],
+            )],
             vec![],
         )
     }
@@ -934,13 +901,19 @@ mod tests {
                 account1(),
                 None,
                 Some(AccountInfo { nonce: 3, balance: U256::from(20), ..Default::default() }),
-                HashMap::from_iter([(slot1(), (U256::ZERO, U256::from(15)))]),
             )],
-            vec![vec![(
-                account1(),
-                Some(Some(AccountInfo { nonce: 1, balance: U256::from(10), ..Default::default() })),
-                vec![(slot1(), U256::from(10))],
-            )]],
+            vec![(account1(), vec![(slot1(), (U256::ZERO, U256::from(15)))])],
+            vec![(
+                vec![(
+                    account1(),
+                    Some(Some(AccountInfo {
+                        nonce: 1,
+                        balance: U256::from(10),
+                        ..Default::default()
+                    })),
+                )],
+                vec![(account1(), vec![(slot1(), U256::from(10))])],
+            )],
             vec![],
         )
     }
@@ -1000,46 +973,45 @@ mod tests {
             status: AccountStatus::Destroyed,
             previous_info: Some(info.clone()),
             previous_status: AccountStatus::Loaded,
-            storage: HashMap::from_iter([(
-                slot1(),
-                StorageSlot::new_changed(U256::from(3), U256::ZERO),
-            )]),
-            storage_was_destroyed: true,
         };
-        let recreate = TransitionAccount {
-            info: Some(info),
-            ..TransitionAccount::new_empty_eip161(HashMap::from_iter([(
-                slot2(),
-                StorageSlot::new_changed(U256::ZERO, U256::from(5)),
-            )]))
+        let destroy_storage = (slot1(), StorageSlot::new_changed(U256::from(3), U256::ZERO));
+        let recreate =
+            TransitionAccount { info: Some(info), ..TransitionAccount::new_empty_eip161() };
+        let recreate_storage = (slot2(), StorageSlot::new_changed(U256::ZERO, U256::from(5)));
+        let transitions = |transition, word| TransitionState {
+            storage: BundleStorage::from_iter([(address, HashMap::from_iter([word]))]),
+            ..TransitionState::single(address, transition)
         };
-        let block_bundle = |transition| {
+        let block_bundle = |transition, word| {
             let mut bundle = BundleState::default();
             bundle.apply_transitions_and_create_reverts(
-                TransitionState::single(address, transition),
+                transitions(transition, word),
                 BundleRetention::Reverts,
             );
             bundle
         };
 
-        let first = block_bundle(destroy);
+        let first = block_bundle(destroy, destroy_storage);
         let mut merged = first.clone();
-        merged.extend(block_bundle(recreate.clone()));
+        merged.extend(block_bundle(recreate.clone(), recreate_storage));
 
         // A single bundle built over both blocks tracks the status across them.
         let mut cumulative = first.clone();
         cumulative.apply_transitions_and_create_reverts(
-            TransitionState::single(
-                address,
+            transitions(
                 TransitionAccount {
                     status: AccountStatus::DestroyedChanged,
                     previous_status: AccountStatus::Destroyed,
                     ..recreate
                 },
+                recreate_storage,
             ),
             BundleRetention::Reverts,
         );
         assert_eq!(merged.state[&address].status, AccountStatus::DestroyedChanged);
+        // The destroyed account's word and the recreated account's word are both still there.
+        assert_eq!(merged.storage(&address, &slot1()), Some(U256::ZERO));
+        assert_eq!(merged.storage(&address, &slot2()), Some(U256::from(5)));
         assert_eq!(merged.reverts, cumulative.reverts);
 
         merged.revert(1);
@@ -1062,8 +1034,6 @@ mod tests {
             status: to,
             previous_info: Some(previous.clone()),
             previous_status: from,
-            storage: HashMap::default(),
-            storage_was_destroyed: false,
         };
         let block_bundle = |transitions: &[TransitionAccount]| {
             let mut bundle = BundleState::default();
@@ -1137,15 +1107,25 @@ mod tests {
         reverted.revert(1);
         assert_eq!(reverted, bundle1);
 
-        // Reverted by additional one gives us empty bundle.
+        // Reverted by additional one leaves no account, no revert and no changed word.
         reverted.revert(1);
-        assert_eq!(reverted, BundleState::default());
+        assert_reverted_to_nothing(&reverted);
 
         let mut reverted = extended.clone();
 
-        // Reverted by bigger number gives us empty bundle
+        // Reverted by bigger number gives the same.
         reverted.revert(10);
-        assert_eq!(reverted, BundleState::default());
+        assert_reverted_to_nothing(&reverted);
+    }
+
+    /// A reverted word stays in the bundle with its original value, because storage has no
+    /// status that could say the word is gone.
+    fn assert_reverted_to_nothing(bundle: &BundleState) {
+        assert!(bundle.state.is_empty());
+        assert!(bundle.reverts.is_empty());
+        assert_eq!(bundle.reverts_size, 0);
+        assert!(bundle.storage.values().flatten().all(|(_, slot)| !slot.is_changed()));
+        assert!(bundle.to_plain_state(OriginalValuesKnown::Yes).storage.is_empty());
     }
 
     #[test]
@@ -1172,17 +1152,15 @@ mod tests {
         let mut b2 = base_bundle2.clone();
         b1.state.get_mut(&account1()).unwrap().status = AccountStatus::Changed;
         b2.state.get_mut(&account1()).unwrap().status = AccountStatus::Destroyed;
-        b2.reverts[0][0].1.wipe_storage = true;
         b1.extend(b2);
         assert_eq!(b1.state.get_mut(&account1()).unwrap().status, AccountStatus::Destroyed);
 
         // test2 extension
-        // revert of b2 should contains plain state of b1.
-        let mut revert1 = base_bundle2.reverts[0][0].clone();
-        revert1.1.wipe_storage = true;
-        revert1.1.storage.insert(slot2(), RevertToSlot::Some(U256::from(15)));
-
-        assert_eq!(b1.reverts.as_ref(), vec![base_bundle1.reverts[0].clone(), vec![revert1]],);
+        // The destroyed account keeps the words of b1, and the revert of b2 is as b2 made it.
+        assert_eq!(b1.storage(&account1(), &slot1()), Some(U256::from(15)));
+        assert_eq!(b1.storage(&account1(), &slot2()), Some(U256::from(15)));
+        assert_eq!(b1.reverts[0], base_bundle1.reverts[0]);
+        assert_eq!(b1.reverts[1].storage, base_bundle2.reverts[0].storage);
 
         // test3
         // bundle1 has InMemoryChange
@@ -1198,21 +1176,72 @@ mod tests {
     }
 
     #[test]
-    fn extend_replaces_destroyed_revert_with_previous_value() {
-        // bundle1 writes slot1 = 10 and slot2 = 15; bundle2 selfdestructs and re-creates
-        // account1, so its revert wipes storage and marks slot1 as destroyed.
-        let mut b1 = test_bundle1();
-        let mut b2 = test_bundle2();
-        b2.state.get_mut(&account1()).unwrap().status = AccountStatus::DestroyedChanged;
-        let revert = &mut b2.reverts[0][0].1;
-        revert.wipe_storage = true;
-        revert.storage.insert(slot1(), RevertToSlot::Destroyed);
+    fn destroyed_account_emits_its_changed_words_and_no_wipe() {
+        let mut bundle = test_bundle1();
+        let account = bundle.state.get_mut(&account1()).unwrap();
+        account.status = AccountStatus::Destroyed;
+        account.info = None;
+        bundle.storage.get_mut(&account1()).unwrap().insert(slot2(), StorageSlot::new(U256::ONE));
 
-        b1.extend(b2);
-        let revert = &b1.reverts[1][0].1;
-        assert!(revert.wipe_storage);
-        assert_eq!(revert.storage.get(&slot1()), Some(&RevertToSlot::Some(U256::from(10))));
-        assert_eq!(revert.storage.get(&slot2()), Some(&RevertToSlot::Some(U256::from(15))));
+        let changeset = bundle.to_plain_state(OriginalValuesKnown::Yes);
+        assert_eq!(
+            changeset.storage,
+            [PlainStorageChangeset {
+                account: account1(),
+                storage: vec![(slot1(), U256::from(10))]
+            }]
+        );
+        assert_eq!(
+            bundle.reverts.to_plain_state_reverts().storage[0],
+            [PlainStorageRevert {
+                account: account1(),
+                storage_revert: bundle.reverts[0].storage[&account1()]
+                    .iter()
+                    .map(|(word, value)| (*word, *value))
+                    .collect(),
+            }]
+        );
+    }
+
+    #[test]
+    fn storage_read_ignores_account_status() {
+        let unwritten = U256::from(9);
+        for status in [
+            AccountStatus::LoadedNotExisting,
+            AccountStatus::InMemoryChange,
+            AccountStatus::Destroyed,
+            AccountStatus::DestroyedChanged,
+            AccountStatus::DestroyedAgain,
+        ] {
+            let mut bundle = test_bundle1();
+            bundle.state.get_mut(&account1()).unwrap().status = status;
+            assert_eq!(bundle.storage(&account1(), &slot1()), Some(U256::from(10)));
+            assert_eq!(bundle.storage(&account1(), &unwritten), None, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn storage_of_an_account_without_info_change_is_applied_and_reverted() {
+        let word = StorageSlot::new_changed(U256::from(7), U256::from(8));
+        let mut bundle = BundleState::default();
+        bundle.apply_transitions_and_create_reverts(
+            TransitionState {
+                storage: BundleStorage::from_iter([(
+                    account1(),
+                    HashMap::from_iter([(slot1(), word)]),
+                )]),
+                ..Default::default()
+            },
+            BundleRetention::Reverts,
+        );
+        assert!(bundle.state.is_empty());
+        assert!(!bundle.is_empty());
+        assert_eq!(bundle.storage(&account1(), &slot1()), Some(U256::from(8)));
+        assert_eq!(bundle.reverts[0].storage[&account1()][&slot1()], U256::from(7));
+        assert_eq!(bundle.size_hint(), 2);
+
+        assert!(bundle.revert_latest());
+        assert_eq!(bundle.storage(&account1(), &slot1()), Some(U256::from(7)));
     }
 
     #[test]
@@ -1237,12 +1266,7 @@ mod tests {
         // State is set to
         assert_eq!(
             state.account(&account1()),
-            Some(&BundleAccount::new(
-                None,
-                Some(AccountInfo::default()),
-                HashMap::default(),
-                AccountStatus::Changed
-            ))
+            Some(&BundleAccount::new(None, Some(AccountInfo::default()), AccountStatus::Changed))
         );
     }
 
@@ -1257,16 +1281,17 @@ mod tests {
             .build();
 
         assert_eq!(state.reverts.len(), 4);
-        assert_eq!(state.reverts[1], vec![]);
-        assert_eq!(state.reverts[3], vec![]);
-        assert_eq!(state.reverts[0].len(), 1);
-        assert_eq!(state.reverts[2].len(), 1);
+        assert_eq!(state.reverts[1], BlockReverts::default());
+        assert_eq!(state.reverts[3], BlockReverts::default());
+        assert_eq!(state.reverts[0].accounts.len(), 1);
+        assert_eq!(state.reverts[2].accounts.len(), 1);
+        assert_eq!(state.reverts[0].storage[&account1()][&slot1()], U256::from(10));
 
-        let (addr1, revert1) = &state.reverts[0][0];
+        let (addr1, revert1) = &state.reverts[0].accounts[0];
         assert_eq!(addr1, &account1());
         assert_eq!(revert1.account, AccountInfoRevert::DeleteIt);
 
-        let (addr2, revert2) = &state.reverts[2][0];
+        let (addr2, revert2) = &state.reverts[2].accounts[0];
         assert_eq!(addr2, &account2());
         assert_eq!(revert2.account, AccountInfoRevert::DoNothing);
     }

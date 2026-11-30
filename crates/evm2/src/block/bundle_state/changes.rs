@@ -1,5 +1,8 @@
-use super::RevertToSlot;
-use crate::{bytecode::Bytecode, evm::AccountInfo};
+use crate::{
+    bytecode::Bytecode,
+    evm::AccountInfo,
+    storage_key::{AccountKey, WordIndex},
+};
 use alloc::vec::Vec;
 use alloy_primitives::{Address, B256, U256};
 
@@ -25,12 +28,10 @@ pub struct StateChangeset {
 /// Used to apply storage changes of plain state to the database.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PlainStorageChangeset {
-    /// Address of account
-    pub address: Address,
-    /// Wipe storage
-    pub wipe_storage: bool,
-    /// Storage key value pairs
-    pub storage: Vec<(U256, U256)>,
+    /// Owner of the storage.
+    pub account: AccountKey,
+    /// Word index and value pairs.
+    pub storage: Vec<(WordIndex, U256)>,
 }
 
 /// Plain Storage Revert.
@@ -38,17 +39,12 @@ pub struct PlainStorageChangeset {
 /// [`PlainStorageRevert`] contains old values of changed storage.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PlainStorageRevert {
-    /// Address of account
-    pub address: Address,
-    /// Whether storage is wiped in this revert
-    ///
-    /// **Note**: Wiped flag is set on first known selfdestruct and would require clearing the
-    /// state of this storage from database (And moving it to revert).
-    pub wiped: bool,
-    /// Contains the storage key and old values of that storage
+    /// Owner of the storage.
+    pub account: AccountKey,
+    /// Contains the word index and old value of that word.
     ///
     /// **Note**: Reverts are **not** sorted.
-    pub storage_revert: Vec<(U256, RevertToSlot)>,
+    pub storage_revert: Vec<(WordIndex, U256)>,
 }
 
 /// Plain state reverts are used to easily store reverts into database.
@@ -60,7 +56,7 @@ pub struct PlainStateReverts {
     ///
     /// **Note**: If AccountInfo is None means that account needs to be removed.
     pub accounts: Vec<Vec<(Address, Option<AccountInfo>)>>,
-    /// Vector of storage with its address.
+    /// Vector of storage with its account, sorted by account within a block.
     pub storage: Vec<Vec<PlainStorageRevert>>,
 }
 
@@ -70,6 +66,3 @@ impl PlainStateReverts {
         Self { accounts: Vec::with_capacity(capacity), storage: Vec::with_capacity(capacity) }
     }
 }
-
-/// Storage reverts
-pub type StorageRevert = Vec<Vec<(Address, bool, Vec<(U256, RevertToSlot)>)>>;

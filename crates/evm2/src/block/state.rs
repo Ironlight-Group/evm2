@@ -1,19 +1,30 @@
 //! Block state accumulated from committed transactions.
 
 use super::bundle_state::{
-    AccountStatus, BundleRetention, BundleState, StorageSlot, TransitionAccount, TransitionState,
+    AccountStatus, BundleRetention, BundleState, BundleStorage, StorageSlot, TransitionAccount,
+    TransitionState,
 };
-use crate::{bytecode::Bytecode, evm::AccountInfo};
+use crate::{
+    bytecode::Bytecode,
+    evm::AccountInfo,
+    storage_key::{AccountKey, WordIndex, account_key},
+};
 use alloc::vec::Vec;
 use alloy_primitives::{
-    Address, B256, U256,
-    map::{AddressMap, B256Map, U256Map, hash_map::Entry},
+    Address, B256,
+    map::{AddressMap, B256Map, hash_map::Entry},
 };
 
-/// One block's account transitions, finalized into a [`BundleState`] with their reverts.
+/// One block's account and storage transitions, finalized into a [`BundleState`] with their
+/// reverts.
+///
+/// Storage carries no status: a storage wipe or an account's creation or deletion changes no
+/// word here, so only the words a transaction writes change. An account whose info is unchanged
+/// has no transition, whatever happens to its storage.
 #[derive(Clone, Debug, Default)]
 pub struct BlockState {
     transitions: AddressMap<TransitionAccount>,
+    storage: BundleStorage,
     contracts: B256Map<Bytecode>,
 }
 
@@ -32,13 +43,10 @@ impl BlockState {
                 account.original.clone(),
                 (!account.selfdestructed).then(|| account.info.clone()),
                 account.created,
-                account.wiped,
-                account.storage.iter().filter_map(|(key, slot)| {
-                    // A wipe reinserts every nonzero value that follows it.
-                    (slot.is_changed() || account.wiped && !slot.present_value().is_zero())
-                        .then_some((*key, *slot))
-                }),
             );
+        }
+        for (account, words) in &changes.storage {
+            self.commit_storage(*account, words.iter().map(|(word, slot)| (*word, *slot)));
         }
     }
 
@@ -61,6 +69,7 @@ impl BlockState {
         let address = changes.address;
         let created = changes.created;
         let wiped = changes.storage.wiped;
+        let info_changed = changes.is_info_changed();
         let original = changes.original.map(AccountInfo::clone_no_code);
         let current = changes.current.map(AccountInfo::clone_no_code);
         let slots = changes
@@ -68,18 +77,17 @@ impl BlockState {
             .changed_slots()
             .map(|(&key, value)| (key, StorageSlot::new_changed(value.original, value.current)));
         let Some(update) = update else {
-            self.commit_account(address, original, current, created, wiped, slots);
+            if info_changed {
+                self.commit_account(address, original, current, created);
+            }
+            self.commit_storage(account_key(&address), slots);
             return;
         };
         let storage: Vec<_> = slots.collect();
-        self.commit_account(
-            address,
-            original.clone(),
-            current.clone(),
-            created,
-            wiped,
-            storage.iter().copied(),
-        );
+        if info_changed {
+            self.commit_account(address, original.clone(), current.clone(), created);
+        }
+        self.commit_storage(account_key(&address), storage.iter().copied());
         update.accounts.push(AccountUpdate { address, original, current, created, wiped, storage });
     }
 
@@ -89,8 +97,6 @@ impl BlockState {
         original: Option<AccountInfo>,
         current: Option<AccountInfo>,
         created: bool,
-        wiped: bool,
-        storage: impl Iterator<Item = (U256, StorageSlot)>,
     ) {
         let entry = self.transitions.entry(address);
         let previous_status = match &entry {
@@ -99,8 +105,6 @@ impl BlockState {
         };
         let status = if current.is_none() {
             previous_status.on_selfdestructed()
-        } else if wiped {
-            AccountStatus::DestroyedChanged
         } else if created {
             previous_status.on_created()
         } else {
@@ -115,43 +119,44 @@ impl BlockState {
                     status,
                     previous_info: original,
                     previous_status,
-                    storage: storage.collect(),
-                    storage_was_destroyed: wiped,
                 });
             }
             Entry::Occupied(mut entry) => {
                 let account = entry.get_mut();
                 account.info = current;
                 account.status = status;
-                // A deletion or wipe starts a new storage lifetime.
-                if wiped
-                    || matches!(status, AccountStatus::Destroyed | AccountStatus::DestroyedAgain)
-                {
-                    account.storage.clear();
-                    account.storage.extend(storage);
-                    account.storage_was_destroyed = true;
-                } else {
-                    // After a wipe, every nonzero value is reinserted, so a slot that returns to
-                    // its original value stays.
-                    let wiped_lifetime = account.storage_was_destroyed || status.was_destroyed();
-                    for (key, slot) in storage {
-                        match account.storage.entry(key) {
-                            Entry::Vacant(entry) => {
-                                entry.insert(slot);
-                            }
-                            Entry::Occupied(mut entry) => {
-                                if !wiped_lifetime
-                                    && entry.get().original_value() == slot.present_value()
-                                {
-                                    entry.remove();
-                                } else {
-                                    entry.get_mut().present_value = slot.present_value();
-                                }
-                            }
-                        }
+            }
+        }
+    }
+
+    /// Merges one transaction's word writes into the block. A word that returns to its value at
+    /// block start is dropped.
+    fn commit_storage(
+        &mut self,
+        account: AccountKey,
+        words: impl Iterator<Item = (WordIndex, StorageSlot)>,
+    ) {
+        let mut words = words.filter(|(_, slot)| slot.is_changed()).peekable();
+        if words.peek().is_none() {
+            return;
+        }
+        let block_words = self.storage.entry(account).or_default();
+        for (word, slot) in words {
+            match block_words.entry(word) {
+                Entry::Vacant(entry) => {
+                    entry.insert(slot);
+                }
+                Entry::Occupied(mut entry) => {
+                    if entry.get().original_value() == slot.present_value() {
+                        entry.remove();
+                    } else {
+                        entry.get_mut().present_value = slot.present_value();
                     }
                 }
             }
+        }
+        if block_words.is_empty() {
+            self.storage.remove(&account);
         }
     }
 
@@ -164,7 +169,7 @@ impl BlockState {
     pub fn into_bundle_with_retention(self, retention: BundleRetention) -> BundleState {
         let mut bundle = BundleState::default();
         bundle.apply_transitions_and_create_reverts(
-            TransitionState { transitions: self.transitions },
+            TransitionState { transitions: self.transitions, storage: self.storage },
             retention,
         );
         bundle.contracts.extend(self.contracts);
@@ -176,6 +181,7 @@ impl BlockState {
 #[derive(Debug, Default)]
 pub struct TransactionChanges {
     accounts: AddressMap<TransactionAccount>,
+    storage: BundleStorage,
     contracts: B256Map<Bytecode>,
 }
 
@@ -188,8 +194,6 @@ struct TransactionAccount {
     info: AccountInfo,
     created: bool,
     selfdestructed: bool,
-    wiped: bool,
-    storage: U256Map<StorageSlot>,
 }
 
 impl Default for TransactionAccount {
@@ -199,8 +203,6 @@ impl Default for TransactionAccount {
             info: AccountInfo::empty(),
             created: false,
             selfdestructed: false,
-            wiped: false,
-            storage: U256Map::default(),
         }
     }
 }
@@ -221,18 +223,11 @@ impl crate::evm::StateChangeSink for TransactionChanges {
         self.contracts.entry(hash).or_insert_with(|| code.clone());
         Ok(())
     }
-    fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
-        let account = self.accounts.entry(address).or_default();
-        account.wiped = true;
-        account.storage.clear();
-        Ok(())
-    }
     fn storage(&mut self, change: crate::evm::StorageChange) -> Result<(), Self::Error> {
-        self.accounts
-            .entry(change.address)
+        self.storage
+            .entry(change.account)
             .or_default()
-            .storage
-            .insert(change.key, StorageSlot::new_changed(change.original, change.current));
+            .insert(change.word, StorageSlot::new_changed(change.original, change.current));
         Ok(())
     }
     fn account(&mut self, change: crate::evm::AccountChangeRef<'_>) -> Result<(), Self::Error> {
@@ -293,7 +288,7 @@ pub struct AccountUpdate {
     /// Whether the account's prior storage was wiped.
     pub wiped: bool,
     /// Storage slots whose value changed.
-    pub storage: Vec<(U256, StorageSlot)>,
+    pub storage: Vec<(WordIndex, StorageSlot)>,
 }
 
 /// Visits a persisted bundle as native changes when seeding an execution cache.
@@ -305,26 +300,25 @@ impl crate::evm::StateChangeSource for BundleSource<'_> {
         for (hash, code) in &self.0.contracts {
             sink.bytecode(*hash, code)?;
         }
-        for (address, account) in self.0.state() {
-            let current = account.info.as_ref();
-            if account.was_destroyed() {
-                sink.storage_wipe(*address)?;
-            }
-            sink.account(crate::evm::AccountChangeRef {
-                address: *address,
-                original: account.original_info.as_ref(),
-                current,
-                created: account.status.is_storage_known() && current.is_some(),
-                selfdestructed: current.is_none(),
-            })?;
-            for (key, value) in &account.storage {
+        for (account, words) in &self.0.storage {
+            for (word, value) in words {
                 sink.storage(crate::evm::StorageChange {
-                    address: *address,
-                    key: *key,
+                    account: *account,
+                    word: *word,
                     original: value.original_value(),
                     current: value.present_value(),
                 })?;
             }
+        }
+        for (address, account) in self.0.state() {
+            let current = account.info.as_ref();
+            sink.account(crate::evm::AccountChangeRef {
+                address: *address,
+                original: account.original_info.as_ref(),
+                current,
+                created: account.original_info.is_none() && current.is_some(),
+                selfdestructed: current.is_none(),
+            })?;
         }
         Ok(())
     }
@@ -342,10 +336,12 @@ fn loaded_status(info: Option<&AccountInfo>) -> AccountStatus {
 mod tests {
     use super::*;
     use crate::{
-        block::bundle_state::OriginalValuesKnown,
+        block::bundle_state::{OriginalValuesKnown, PlainStorageChangeset},
         evm::{AccountChangeRef, AccountChanges, StateChangeSink, StorageChange, StorageOverlay},
         test_utils::storage_slot,
     };
+    use alloc::vec;
+    use alloy_primitives::U256;
 
     /// Builds a storage overlay from `(key, original, current)` slots.
     fn overlay(wiped: bool, slots: &[(U256, U256, U256)]) -> StorageOverlay {
@@ -455,6 +451,7 @@ mod tests {
             native.commit_account_changes(changes, None);
             native.commit_account_changes(read, None);
             assert_eq!(native.transitions, converted.transitions, "step {step}");
+            assert_eq!(native.storage, converted.storage, "step {step}");
             assert_eq!(native.contracts, converted.contracts);
         }
         let mut native = native.into_bundle();
@@ -466,15 +463,15 @@ mod tests {
     }
 
     #[test]
-    fn stream_commit_keeps_unchanged_slot_after_wipe() {
+    fn stream_commit_drops_storage_wipe() {
         let address = Address::with_last_byte(1);
         let info = AccountInfo { nonce: 1, ..Default::default() };
         let mut changes = TransactionChanges::default();
         changes.storage_wipe(address).unwrap();
         changes
             .storage(StorageChange {
-                address,
-                key: U256::from(3),
+                account: address,
+                word: U256::from(3),
                 original: U256::from(5),
                 current: U256::from(5),
             })
@@ -482,12 +479,11 @@ mod tests {
         changes.account_read(address, Some(&info)).unwrap();
         let mut block = BlockState::new();
         block.commit(&changes);
-        let bundle = block.into_bundle();
-        assert_eq!(bundle.storage(&address, U256::from(3)), Some(U256::from(5)));
+        assert!(block.into_bundle().is_empty());
     }
 
     #[test]
-    fn created_account_keeps_its_storage_wipe() {
+    fn storage_wipe_of_created_account_reaches_no_changeset() {
         let address = Address::with_last_byte(1);
         let info = AccountInfo { balance: U256::ONE, ..Default::default() };
         let storage = overlay(true, &[]);
@@ -506,13 +502,14 @@ mod tests {
             None,
         );
         let bundle = block.into_bundle();
-        assert!(bundle.account(&address).unwrap().was_destroyed());
+        assert!(!bundle.account(&address).unwrap().was_destroyed());
         let changeset = bundle.to_plain_state(OriginalValuesKnown::Yes);
-        assert!(changeset.storage.iter().any(|storage| storage.wipe_storage));
+        assert_eq!(changeset.accounts, [(address, Some(info))]);
+        assert!(changeset.storage.is_empty());
     }
 
     #[test]
-    fn slot_returning_to_original_after_wipe_is_reinserted() {
+    fn slot_returning_to_original_is_dropped_despite_wipe() {
         let address = Address::with_last_byte(1);
         let info = AccountInfo { nonce: 1, ..Default::default() };
         let mut block = BlockState::new();
@@ -535,12 +532,11 @@ mod tests {
                 None,
             );
         }
-        let bundle = block.into_bundle();
-        assert_eq!(bundle.storage(&address, U256::from(3)), Some(U256::from(5)));
+        assert!(block.into_bundle().is_empty());
     }
 
     #[test]
-    fn live_account_wipe_drops_earlier_slots() {
+    fn storage_wipe_keeps_earlier_words() {
         let address = Address::with_last_byte(1);
         let info = AccountInfo { nonce: 1, ..Default::default() };
         let mut block = BlockState::new();
@@ -564,9 +560,10 @@ mod tests {
             );
         }
         let bundle = block.into_bundle();
-        let account = bundle.account(&address).unwrap();
-        assert_eq!(account.storage_slot(U256::from(3)), Some(U256::ZERO));
-        assert_eq!(account.storage_slot(U256::from(4)), Some(U256::from(2)));
+        assert_eq!(bundle.account(&address), None);
+        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::ONE));
+        assert_eq!(bundle.storage(&address, &U256::from(4)), Some(U256::from(2)));
+        assert_eq!(bundle.storage(&address, &U256::from(5)), None);
     }
 
     #[test]
@@ -629,14 +626,14 @@ mod tests {
     }
 
     #[test]
-    fn storage_only_change_retains_account_and_reverts() {
+    fn storage_only_change_has_no_account_transition_and_reverts() {
         let address = Address::with_last_byte(1);
         let info = AccountInfo { nonce: 1, ..Default::default() };
         let mut changes = TransactionChanges::default();
         changes
             .storage(StorageChange {
-                address,
-                key: U256::from(3),
+                account: address,
+                word: U256::from(3),
                 original: U256::from(7),
                 current: U256::from(8),
             })
@@ -645,15 +642,16 @@ mod tests {
         let mut block = BlockState::new();
         block.commit(&changes);
         let mut bundle = block.into_bundle();
-        assert_eq!(bundle.account(&address).unwrap().info.as_ref().unwrap().nonce, 1);
-        assert_eq!(bundle.storage(&address, U256::from(3)), Some(U256::from(8)));
+        assert_eq!(bundle.account(&address), None);
+        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::from(8)));
         assert_eq!(bundle.reverts.len(), 1);
+        assert!(bundle.reverts[0].accounts.is_empty());
         assert!(bundle.revert_latest());
-        assert_eq!(bundle.storage(&address, U256::from(3)), Some(U256::from(7)));
+        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::from(7)));
     }
 
     #[test]
-    fn destroy_then_recreate_retains_parent_storage_wipe() {
+    fn destroy_then_recreate_changes_only_written_words() {
         let address = Address::with_last_byte(1);
         let original = AccountInfo { nonce: 1, balance: U256::from(7), ..Default::default() };
         let recreated = AccountInfo { nonce: 1, balance: U256::from(9), ..Default::default() };
@@ -673,8 +671,8 @@ mod tests {
         created.storage_wipe(address).unwrap();
         created
             .storage(StorageChange {
-                address,
-                key: U256::from(3),
+                account: address,
+                word: U256::from(3),
                 original: U256::ZERO,
                 current: U256::from(8),
             })
@@ -694,8 +692,15 @@ mod tests {
         assert!(account.was_destroyed());
         assert_eq!(account.original_info.as_ref().unwrap().balance, U256::from(7));
         assert_eq!(account.info.as_ref().unwrap().balance, U256::from(9));
-        assert_eq!(account.storage_slot(U256::from(4)), Some(U256::ZERO));
-        assert_eq!(account.storage_slot(U256::from(3)), Some(U256::from(8)));
-        assert!(bundle.reverts[0][0].1.wipe_storage);
+        assert_eq!(bundle.storage(&address, &U256::from(4)), None);
+        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::from(8)));
+        assert_eq!(bundle.reverts[0].storage[&address][&U256::from(3)], U256::ZERO);
+        assert_eq!(
+            bundle.to_plain_state(OriginalValuesKnown::Yes).storage,
+            [PlainStorageChangeset {
+                account: address,
+                storage: vec![(U256::from(3), U256::from(8))]
+            }]
+        );
     }
 }

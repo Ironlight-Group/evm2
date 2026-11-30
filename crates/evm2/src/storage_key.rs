@@ -1,7 +1,7 @@
 use crate::interpreter::Word;
 use alloy_primitives::{
-    Address, B256, FixedBytes,
-    map::{FbBuildHasher, HashMap, HashSet},
+    Address, FixedBytes, U256,
+    map::{AddressMap, FbBuildHasher, HashMap, HashSet, U256Map},
 };
 use core::{
     cmp::Ordering,
@@ -9,49 +9,83 @@ use core::{
     mem,
 };
 
-/// Hash map keyed by storage account and slot.
-pub type StorageKeyMap<V> = HashMap<StorageKey, V, FbBuildHasher<52>>;
+/// Owner of persistent storage.
+pub type AccountKey = Address;
 
-/// Hash set keyed by storage account and slot.
-pub type StorageKeySet = HashSet<StorageKey, FbBuildHasher<52>>;
+/// Position of a storage word within its account. Not the 32-byte [`Word`] value type.
+pub type WordIndex = U256;
 
-/// Storage key for account-address and storage-slot pairs.
+/// Hash map keyed by storage owner.
+pub type AccountKeyMap<V> = AddressMap<V>;
+
+/// Hash map keyed by word position.
+pub type WordIndexMap<V> = U256Map<V>;
+
+const WORD_INDEX_LEN: usize = mem::size_of::<WordIndex>();
+const STORAGE_KEY_LEN: usize = mem::size_of::<StorageKey>();
+
+/// Hash map keyed by storage account and word.
+pub type StorageKeyMap<V> = HashMap<StorageKey, V, FbBuildHasher<STORAGE_KEY_LEN>>;
+
+/// Hash set keyed by storage account and word.
+pub type StorageKeySet = HashSet<StorageKey, FbBuildHasher<STORAGE_KEY_LEN>>;
+
+/// Storage key for account and word pairs.
 #[derive(Clone, Copy, Debug, Default, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct StorageKey {
-    address: Address,
-    key: B256,
+    account: AccountKey,
+    /// Big-endian, so the bytes compare like the numeric word index.
+    word: FixedBytes<WORD_INDEX_LEN>,
 }
 
-const _: () = assert!(mem::size_of::<StorageKey>() == mem::size_of::<FixedBytes<52>>());
+const _: () = assert!(STORAGE_KEY_LEN == mem::size_of::<AccountKey>() + WORD_INDEX_LEN);
 
 impl StorageKey {
-    /// Creates a storage key from an account address and slot.
+    /// Creates a storage key from an account and a word index.
     #[inline]
-    pub fn new(address: Address, key: Word) -> Self {
-        Self { address, key: B256::from(key) }
+    pub const fn new(account: AccountKey, word: WordIndex) -> Self {
+        Self { account, word: FixedBytes(word.to_be_bytes()) }
     }
 
-    /// Returns the account address.
+    /// Creates the storage key the interpreter addresses with an account address and a slot.
     #[inline]
-    pub const fn address(self) -> Address {
-        self.address
+    pub const fn from_slot(address: &Address, slot: &Word) -> Self {
+        Self::new(account_key(address), word_index(slot))
     }
 
-    /// Returns the storage slot.
+    /// Returns the account.
     #[inline]
-    pub const fn key(self) -> Word {
-        Word::from_be_bytes(self.key.0)
+    pub const fn account(self) -> AccountKey {
+        self.account
+    }
+
+    /// Returns the word index.
+    #[inline]
+    pub const fn word(self) -> WordIndex {
+        WordIndex::from_be_bytes(self.word.0)
     }
 
     #[inline]
-    const fn as_fixed_bytes(&self) -> &FixedBytes<52> {
-        // SAFETY: `StorageKey` is `repr(C)` and contains exactly an `Address` followed by a `B256`;
-        // both are transparent fixed-byte wrappers, and the size assertion above guarantees 52
-        // bytes.
-        unsafe { &*(core::ptr::from_ref(self).cast::<FixedBytes<52>>()) }
+    const fn as_fixed_bytes(&self) -> &FixedBytes<STORAGE_KEY_LEN> {
+        // SAFETY: `StorageKey` is `repr(C)` and contains exactly an `AccountKey` followed by the
+        // word bytes; both are transparent fixed-byte wrappers, and the size assertion above
+        // rules out padding.
+        unsafe { &*(core::ptr::from_ref(self).cast::<FixedBytes<STORAGE_KEY_LEN>>()) }
     }
+}
+
+/// Returns the storage owner of the account the interpreter addresses.
+#[inline]
+pub const fn account_key(address: &Address) -> AccountKey {
+    *address
+}
+
+/// Returns the word index of the slot the interpreter addresses.
+#[inline]
+pub const fn word_index(slot: &Word) -> WordIndex {
+    *slot
 }
 
 impl PartialEq for StorageKey {
@@ -61,7 +95,7 @@ impl PartialEq for StorageKey {
     }
 }
 
-/// Orders by address, then by slot: the big-endian slot bytes compare like the numeric slot.
+/// Orders by account, then by word: the big-endian word bytes compare like the numeric index.
 impl Ord for StorageKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
