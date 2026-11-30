@@ -1,9 +1,7 @@
 [workspace]
 members = [
-    "crates/cli",
     "crates/evm2",
     "crates/macros",
-    "crates/eest",
     "crates/inspectors",
     "crates/jit",
     "crates/jit/backend",
@@ -14,6 +12,8 @@ members = [
     "crates/jit/llvm",
     "crates/jit/runtime",
 ]
+# rbc-flat-keys: the EEST runner and CLI depend on full-width storage keys.
+exclude = ["crates/cli", "crates/eest"]
 resolver = "3"
 
 [workspace.package]
