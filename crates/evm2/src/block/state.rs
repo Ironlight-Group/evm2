@@ -339,8 +339,13 @@ fn loaded_status(info: Option<&AccountInfo>) -> AccountStatus {
 mod tests {
     use super::*;
     use crate::{
+        SpecId, Version,
         block::bundle_state::{OriginalValuesKnown, PlainStorageChangeset},
-        evm::{AccountChangeRef, AccountChanges, StateChangeSink, StorageChange, StorageOverlay},
+        evm::{
+            AccountChangeRef, AccountChanges, BlockStateAccumulator, CacheDB, State,
+            StateChangeSink, StateChangeSource, StorageChange, StorageOverlay, Tracked,
+        },
+        interpreter::Word,
         test_utils::storage_slot,
     };
     use alloc::vec;
@@ -567,6 +572,93 @@ mod tests {
         assert_eq!(bundle.storage(&account_key(&address), &3), Some(U256::ONE));
         assert_eq!(bundle.storage(&account_key(&address), &4), Some(U256::from(2)));
         assert_eq!(bundle.storage(&account_key(&address), &5), None);
+    }
+
+    /// Commits the finalized transaction into `block` and `accumulator`, then into the accepted
+    /// overlay.
+    fn commit_into(
+        state: &mut State<'_>,
+        block: &mut BlockState,
+        accumulator: &mut BlockStateAccumulator,
+    ) {
+        for changes in state.transaction_changes().account_changes() {
+            block.commit_account_changes(changes, None);
+        }
+        let Ok(()) = state.transaction_changes().visit(accumulator);
+        state.commit_transaction();
+    }
+
+    /// Id `K` of an address holds word 3 = 5 on disk. An account created there, or created and
+    /// destroyed there, reads that word like any other account: in its transaction, in the next
+    /// transaction, and through the block's changes in the next block.
+    #[test]
+    fn created_and_destroyed_accounts_read_persisted_words() {
+        let caller = Address::with_last_byte(1);
+        let (cleared, destroyed) = (Address::with_last_byte(2), Address::with_last_byte(3));
+        let key = Word::from(3);
+        let version = Version::base(SpecId::CANCUN);
+        let mut db = CacheDB::default();
+        for address in [cleared, destroyed] {
+            db.insert_account_storage(&address, &key, &Word::from(5));
+        }
+        let mut state = State::new(db);
+        let mut block = BlockState::new();
+        let mut accumulator = BlockStateAccumulator::new();
+
+        state.create_account(&caller, &cleared, &Word::ZERO, version.features).unwrap().unwrap();
+        assert_eq!(state.storage_slot_untracked(&cleared, &key).unwrap(), Word::from(5));
+        let mut slot = state.storage_slot(&cleared, key).unwrap();
+        assert_eq!((slot.original(), slot.current()), (Word::from(5), Word::from(5)));
+        slot.write(Word::ZERO);
+        state.create_account(&caller, &destroyed, &Word::ZERO, version.features).unwrap().unwrap();
+        state.storage_slot(&destroyed, key).unwrap().write(Word::from(7));
+        state.account(&destroyed).unwrap().mark_destructed();
+        state.finalize_transaction_(version);
+        commit_into(&mut state, &mut block, &mut accumulator);
+
+        assert_eq!(state.storage_slot_untracked(&cleared, &key).unwrap(), Word::ZERO);
+        assert_eq!(state.storage_slot_untracked(&destroyed, &key).unwrap(), Word::from(5));
+        let slot = state.storage_slot(&destroyed, key).unwrap();
+        assert_eq!((slot.original(), slot.current()), (Word::from(5), Word::from(5)));
+        let words = accumulator.storage_sorted();
+        let words: Vec<_> =
+            words.iter().map(|(key, delta)| (key.account(), key.word(), **delta)).collect();
+        assert_eq!(
+            words,
+            [(account_key(&cleared), 3, Tracked::from_parts(Word::from(5), Word::ZERO))]
+        );
+        let bundle = block.into_bundle();
+        assert_eq!(bundle.storage(&account_key(&cleared), &3), Some(Word::ZERO));
+        assert_eq!(bundle.storage(&account_key(&destroyed), &3), None);
+    }
+
+    /// A destroyed account keeps the words earlier transactions of the block wrote, in the
+    /// accepted overlay and in the block's changes.
+    #[test]
+    fn destroyed_account_keeps_words_of_earlier_transactions() {
+        let address = Address::with_last_byte(2);
+        let key = Word::from(3);
+        let version = Version::base(SpecId::LONDON);
+        let mut db = CacheDB::default();
+        db.insert_account_info(&address, AccountInfo::default().with_nonce(1));
+        db.insert_account_storage(&address, &key, &Word::from(5));
+        let mut state = State::new(db);
+        let mut block = BlockState::new();
+        let mut accumulator = BlockStateAccumulator::new();
+
+        state.storage_slot(&address, key).unwrap().write(Word::from(7));
+        state.finalize_transaction_(version);
+        commit_into(&mut state, &mut block, &mut accumulator);
+        state.storage_slot(&address, key).unwrap().write(Word::from(8));
+        state.account(&address).unwrap().mark_destructed();
+        state.finalize_transaction_(version);
+        commit_into(&mut state, &mut block, &mut accumulator);
+
+        assert_eq!(state.storage_slot_untracked(&address, &key).unwrap(), Word::from(7));
+        let words = accumulator.storage_sorted();
+        let words: Vec<_> = words.iter().map(|(key, delta)| (key.word(), **delta)).collect();
+        assert_eq!(words, [(3, Tracked::from_parts(Word::from(5), Word::from(7)))]);
+        assert_eq!(block.into_bundle().storage(&account_key(&address), &3), Some(Word::from(7)));
     }
 
     #[test]
