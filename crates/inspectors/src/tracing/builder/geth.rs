@@ -567,7 +567,7 @@ mod tests {
     use crate::tracing::types::{CallLog, CallTrace};
     use alloy_primitives::{B256, U256, address};
     use evm2::{
-        AccountInfo, DatabaseError,
+        AccountInfo, AccountKey, DatabaseError, WordIndex,
         bytecode::Bytecode,
         evm::{DbResult, DynDatabase, InMemoryDB},
         interpreter::{InstrStop, Word, op},

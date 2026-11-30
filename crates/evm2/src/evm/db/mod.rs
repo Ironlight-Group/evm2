@@ -576,7 +576,8 @@ mod tests {
     }
 
     const REF_ACCOUNT: Address = Address::with_last_byte(0xaa);
-    const REF_SLOT: Word = Word::from_limbs([7, 0, 0, 0]);
+    const REF_STORAGE: AccountKey = crate::account_key(&REF_ACCOUNT);
+    const REF_WORD: WordIndex = 7;
 
     /// Read-only fixture: one account with code, one slot, one block hash.
     struct RefDb {
@@ -612,8 +613,8 @@ mod tests {
             })
         }
 
-        fn get_storage(&self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
-            Ok(if *address == REF_ACCOUNT && *key == REF_SLOT { self.balance } else { Word::ZERO })
+        fn get_storage(&self, account: &AccountKey, word: &WordIndex) -> Result<Word, Self::Error> {
+            Ok(if *account == REF_STORAGE && *word == REF_WORD { self.balance } else { Word::ZERO })
         }
 
         fn get_block_hash(&self, number: &Word) -> Result<B256, Self::Error> {
@@ -631,7 +632,7 @@ mod tests {
         assert_eq!(account.balance, Word::from(5));
         assert_eq!(account.code_hash, db.code.hash_slow());
         assert_eq!(
-            DynDatabase::get_storage(&mut cache, &REF_ACCOUNT, &REF_SLOT).unwrap(),
+            DynDatabase::get_storage(&mut cache, &REF_STORAGE, &REF_WORD).unwrap(),
             Word::from(5)
         );
         cache.cache.contracts.clear();
@@ -714,14 +715,14 @@ mod tests {
             let errors = [
                 shared.get_account(&REF_ACCOUNT).unwrap_err(),
                 shared.get_code_by_hash(&B256::ZERO).unwrap_err(),
-                shared.get_storage(&REF_ACCOUNT, &REF_SLOT).unwrap_err(),
+                shared.get_storage(&REF_STORAGE, &REF_WORD).unwrap_err(),
                 shared.get_block_hash(&Word::ZERO).unwrap_err(),
             ];
             let mutable: &mut dyn DynDatabase = &mut adapter;
             let mutable_errors = [
                 mutable.get_account(&REF_ACCOUNT).unwrap_err(),
                 mutable.get_code_by_hash(&B256::ZERO).unwrap_err(),
-                mutable.get_storage(&REF_ACCOUNT, &REF_SLOT).unwrap_err(),
+                mutable.get_storage(&REF_STORAGE, &REF_WORD).unwrap_err(),
                 mutable.get_block_hash(&Word::ZERO).unwrap_err(),
             ];
             for error in errors.into_iter().chain(mutable_errors) {

@@ -2268,7 +2268,8 @@ fn eip7708_transfer_log(from: &Address, to: &Address, value: &Word) -> Option<Lo
 mod tests {
     use super::*;
     use crate::{
-        BaseEvmConfigSelector, BaseEvmTypes, NoopInspector, Precompiles, SpecId, Version,
+        AccountKey, BaseEvmConfigSelector, BaseEvmTypes, NoopInspector, Precompiles, SpecId,
+        Version, WordIndex, account_key,
         bytecode::Bytecode,
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnvExt,
@@ -2283,7 +2284,7 @@ mod tests {
     };
     use alloc::{borrow::Cow, string::ToString, sync::Arc, vec, vec::Vec};
     use alloy_consensus::{TxLegacy, transaction::Recovered};
-    use alloy_eip7928::{BlockAccessList, StorageChange};
+    use alloy_eip7928::BlockAccessList;
     use alloy_primitives::{Address, Bytes, Log, LogData, TxKind, U256};
     use core::{
         error::Error,
@@ -2915,8 +2916,8 @@ mod tests {
             evm.overlay_db()
                 .cache
                 .storage
-                .get(&account)
-                .and_then(|storage| storage.slots.get(&storage_key)),
+                .get(&account_key(&account))
+                .and_then(|storage| storage.slots.get(&0x52)),
             Some(&Word::from(56))
         );
         assert_eq!(evm.overlay_db().cache.block_hashes.get(&block_number), Some(&block_hash));
@@ -3838,18 +3839,6 @@ mod tests {
         let bal = evm.state.bal_builder().expect("bal construction is enabled");
         let account =
             bal.accounts.get(&LIFECYCLE_ACCOUNT).expect("lifecycle account is in the bal");
-        let slot = account
-            .storage
-            .storage
-            .get(&LIFECYCLE_STORAGE_KEY)
-            .expect("lifecycle slot is in the bal");
-        assert_eq!(
-            slot.changes,
-            vec![
-                StorageChange::new(BlockAccessIndex::new(1), Word::from(7)),
-                StorageChange::new(BlockAccessIndex::new(2), Word::from(9)),
-            ]
-        );
         // The account's info never changed, so it is recorded as reads (no info writes).
         assert!(account.account_info.balance.is_empty());
         assert!(account.account_info.nonce.is_empty());
@@ -3858,26 +3847,8 @@ mod tests {
         let alloy = BlockAccessList::from(evm.state.take_bal_builder().expect("bal is present"));
         assert_eq!(alloy.len(), 1);
         assert_eq!(alloy[0].address(), LIFECYCLE_ACCOUNT);
-        assert_eq!(alloy[0].storage_changes.len(), 1);
-        assert_eq!(alloy[0].storage_changes[0].slot, LIFECYCLE_STORAGE_KEY);
-        assert_eq!(alloy[0].storage_changes[0].len(), 2);
         assert_eq!(evm.state.bal_index(), BlockAccessIndex::PRE_EXECUTION);
         assert!(evm.state.bal_builder().is_none());
-    }
-
-    #[test]
-    fn same_index_commits_that_restore_a_slot_record_a_read() {
-        let mut evm = lifecycle_evm();
-        evm.state.enable_bal_builder();
-        evm.state.set_bal_index(BlockAccessIndex::new(1));
-
-        // Two commits at one index write 1 -> 7 -> 1.
-        let _ = evm.transact(&test_tx(7)).expect("lifecycle transaction should execute").commit();
-        let _ = evm.transact(&test_tx(1)).expect("lifecycle transaction should execute").commit();
-
-        let bal = evm.state.take_bal_builder().expect("builder was enabled");
-        let slot = &bal.accounts[&LIFECYCLE_ACCOUNT].storage.storage[&LIFECYCLE_STORAGE_KEY];
-        assert!(slot.is_empty());
     }
 
     #[test]

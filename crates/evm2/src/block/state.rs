@@ -473,8 +473,8 @@ mod tests {
         changes.storage_wipe(address).unwrap();
         changes
             .storage(StorageChange {
-                account: address,
-                word: U256::from(3),
+                account: account_key(&address),
+                word: 3,
                 original: U256::from(5),
                 current: U256::from(5),
             })
@@ -564,9 +564,9 @@ mod tests {
         }
         let bundle = block.into_bundle();
         assert_eq!(bundle.account(&address), None);
-        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::ONE));
-        assert_eq!(bundle.storage(&address, &U256::from(4)), Some(U256::from(2)));
-        assert_eq!(bundle.storage(&address, &U256::from(5)), None);
+        assert_eq!(bundle.storage(&account_key(&address), &3), Some(U256::ONE));
+        assert_eq!(bundle.storage(&account_key(&address), &4), Some(U256::from(2)));
+        assert_eq!(bundle.storage(&account_key(&address), &5), None);
     }
 
     #[test]
@@ -635,8 +635,8 @@ mod tests {
         let mut changes = TransactionChanges::default();
         changes
             .storage(StorageChange {
-                account: address,
-                word: U256::from(3),
+                account: account_key(&address),
+                word: 3,
                 original: U256::from(7),
                 current: U256::from(8),
             })
@@ -646,11 +646,11 @@ mod tests {
         block.commit(&changes);
         let mut bundle = block.into_bundle();
         assert_eq!(bundle.account(&address), None);
-        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::from(8)));
+        assert_eq!(bundle.storage(&account_key(&address), &3), Some(U256::from(8)));
         assert_eq!(bundle.reverts.len(), 1);
         assert!(bundle.reverts[0].accounts.is_empty());
         assert!(bundle.revert_latest());
-        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::from(7)));
+        assert_eq!(bundle.storage(&account_key(&address), &3), Some(U256::from(7)));
     }
 
     #[test]
@@ -674,8 +674,8 @@ mod tests {
         created.storage_wipe(address).unwrap();
         created
             .storage(StorageChange {
-                account: address,
-                word: U256::from(3),
+                account: account_key(&address),
+                word: 3,
                 original: U256::ZERO,
                 current: U256::from(8),
             })
@@ -695,14 +695,14 @@ mod tests {
         assert!(account.was_destroyed());
         assert_eq!(account.original_info.as_ref().unwrap().balance, U256::from(7));
         assert_eq!(account.info.as_ref().unwrap().balance, U256::from(9));
-        assert_eq!(bundle.storage(&address, &U256::from(4)), None);
-        assert_eq!(bundle.storage(&address, &U256::from(3)), Some(U256::from(8)));
-        assert_eq!(bundle.reverts[0].storage[&address][&U256::from(3)], U256::ZERO);
+        assert_eq!(bundle.storage(&account_key(&address), &4), None);
+        assert_eq!(bundle.storage(&account_key(&address), &3), Some(U256::from(8)));
+        assert_eq!(bundle.reverts[0].storage[&account_key(&address)][&3], U256::ZERO);
         assert_eq!(
             bundle.to_plain_state(OriginalValuesKnown::Yes).storage,
             [PlainStorageChangeset {
-                account: address,
-                storage: vec![(U256::from(3), U256::from(8))]
+                account: account_key(&address),
+                storage: vec![(3, U256::from(8))]
             }]
         );
     }

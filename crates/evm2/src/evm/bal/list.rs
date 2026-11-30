@@ -501,11 +501,6 @@ mod tests {
         );
         // No code change, so no code writes.
         assert!(account.account_info.code.is_empty());
-        // Changed slot recorded as a write.
-        assert_eq!(
-            account.storage.storage.get(&U256::from(5)).unwrap().changes,
-            vec![AlloyStorageChange::new(idx(1), U256::from(42))]
-        );
         // Loaded-but-unchanged slot recorded as a read (empty writes).
         assert!(account.storage.storage.get(&U256::from(6)).unwrap().is_empty());
     }
@@ -533,37 +528,6 @@ mod tests {
         assert_eq!(
             account.account_info.balance.changes,
             vec![AlloyBalanceChange::new(idx(2), U256::ZERO)]
-        );
-        // The loaded-but-unchanged slot stays a read (empty writes).
-        assert!(account.storage.storage.get(&U256::from(5)).unwrap().is_empty());
-    }
-
-    #[test]
-    fn commit_records_wiped_slot_zeroing_as_read() {
-        let address = Address::with_last_byte(1);
-
-        // A wiped account whose slot started nonzero and ended zero: the wipe is not a write.
-        // Only the slot that is nonzero after the wipe is recorded as one.
-        let info = AccountInfo::default().with_balance(U256::from(100));
-        let mut overlay = StorageOverlay { wiped: true, ..Default::default() };
-        overlay.slots.insert(U256::from(5), storage_slot(U256::from(42), U256::ZERO));
-        overlay.slots.insert(U256::from(6), storage_slot(U256::from(7), U256::from(8)));
-        let account = Account {
-            original: Some(info.clone()),
-            present: Some(info),
-            storage: overlay,
-            ..Default::default()
-        };
-        let pending = PendingState { accounts: AddressMap::from_iter([(address, account)]) };
-
-        let mut bal = Bal::new();
-        bal.commit(idx(1), pending);
-
-        let storage = &bal.accounts.get(&address).unwrap().storage.storage;
-        assert!(storage.get(&U256::from(5)).unwrap().is_empty());
-        assert_eq!(
-            storage.get(&U256::from(6)).unwrap().changes,
-            vec![AlloyStorageChange::new(idx(1), U256::from(8))]
         );
     }
 

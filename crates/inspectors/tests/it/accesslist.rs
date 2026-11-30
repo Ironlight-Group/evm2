@@ -142,7 +142,7 @@ fn test_access_list_authorization_exclusions() {
 
 #[test]
 fn later_top_level_call_keeps_slots_touched_by_earlier_calls() {
-    let caller = Address::repeat_byte(0xaa);
+    let caller = Address::with_last_byte(0xaa);
     // Calls `token` with no input.
     let router = Address::with_last_byte(0x42);
     // Reads the slot keyed by its caller.

@@ -615,10 +615,9 @@ mod tests {
     #[test]
     fn async_database_adapts_to_dyn_database() {
         let mut db = AsyncDb::new(TestDb);
-        let address = Address::ZERO;
-        let key = Word::from(7);
+        let (account, word): (AccountKey, WordIndex) = (0, 7);
         let mut future = core::pin::pin!(on_fiber(|| {
-            DynDatabase::get_storage(&mut db, &address, &key).unwrap()
+            DynDatabase::get_storage(&mut db, &account, &word).unwrap()
         }));
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -632,10 +631,9 @@ mod tests {
     #[test]
     fn async_database_suspends_until_ready() {
         let mut db = AsyncDb::new(PendingDb { pending: true });
-        let address = Address::ZERO;
-        let key = Word::from(7);
+        let (account, word): (AccountKey, WordIndex) = (0, 7);
         let mut future = core::pin::pin!(on_fiber(|| {
-            DynDatabase::get_storage(&mut db, &address, &key).unwrap()
+            DynDatabase::get_storage(&mut db, &account, &word).unwrap()
         }));
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -650,9 +648,8 @@ mod tests {
     #[test]
     fn async_database_returns_owned_database_error() {
         let mut db = AsyncDb::new(FailingDb);
-        let address = Address::ZERO;
-        let key = Word::from(7);
-        let code = on_fiber(|| DynDatabase::get_storage(&mut db, &address, &key).unwrap_err());
+        let (account, word): (AccountKey, WordIndex) = (0, 7);
+        let code = on_fiber(|| DynDatabase::get_storage(&mut db, &account, &word).unwrap_err());
         let code = poll_ready(code).unwrap();
 
         assert_eq!(code.to_string(), "storage read failed");
@@ -666,7 +663,7 @@ mod tests {
 
         drop(assert_send(db.get_account(Address::ZERO)));
         drop(assert_send(db.get_code_by_hash(B256::ZERO)));
-        drop(assert_send(db.get_storage(Address::ZERO, Word::ZERO)));
+        drop(assert_send(db.get_storage(0, 0)));
         drop(assert_send(db.get_block_hash(Word::ZERO)));
     }
 
@@ -856,9 +853,8 @@ mod tests {
 
         evm.set_inspector(NonSendInspector { marker });
 
-        let address = Address::ZERO;
-        let key = Word::from(7);
-        let value = evm.database_mut().get_storage(&address, &key).unwrap();
+        let (account, word): (AccountKey, WordIndex) = (0, 7);
+        let value = evm.database_mut().get_storage(&account, &word).unwrap();
 
         assert_eq!(value, Word::from(9));
     }
@@ -885,9 +881,8 @@ mod tests {
     #[test]
     fn synchronous_database_requires_fiber() {
         let mut db = AsyncDb::new(TestDb);
-        let address = Address::ZERO;
-        let key = Word::from(7);
-        let code = DynDatabase::get_storage(&mut db, &address, &key).unwrap_err();
+        let (account, word): (AccountKey, WordIndex) = (0, 7);
+        let code = DynDatabase::get_storage(&mut db, &account, &word).unwrap_err();
 
         assert_eq!(code.to_string(), "async host operation requires EVM async fiber execution");
         assert!(code.is_fatal());
@@ -1296,8 +1291,8 @@ mod tests {
 
         async fn get_storage(
             &mut self,
-            _address: Address,
-            _key: Word,
+            _account: AccountKey,
+            _word: WordIndex,
         ) -> Result<Word, Self::Error> {
             Ok(Word::from(9))
         }
@@ -1327,8 +1322,8 @@ mod tests {
 
         async fn get_storage(
             &mut self,
-            _address: Address,
-            _key: Word,
+            _account: AccountKey,
+            _word: WordIndex,
         ) -> Result<Word, Self::Error> {
             PendingStorage { pending: &mut self.pending }.await;
             Ok(Word::from(9))
@@ -1363,8 +1358,8 @@ mod tests {
 
         async fn get_storage(
             &mut self,
-            _address: Address,
-            _key: Word,
+            _account: AccountKey,
+            _word: WordIndex,
         ) -> Result<Word, Self::Error> {
             PendingForever.await;
             Ok(Word::ZERO)
@@ -1410,8 +1405,8 @@ mod tests {
 
         async fn get_storage(
             &mut self,
-            _address: Address,
-            _key: Word,
+            _account: AccountKey,
+            _word: WordIndex,
         ) -> Result<Word, Self::Error> {
             Err(TestError)
         }

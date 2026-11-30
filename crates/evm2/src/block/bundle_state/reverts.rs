@@ -197,7 +197,6 @@ impl Ord for AccountInfoRevert {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::storage_key::AccountKey;
     use alloc::vec;
 
     #[test]
@@ -219,8 +218,8 @@ mod test {
 
     #[test]
     fn storage_reverts_are_keyed_by_account_then_word() {
-        let (first, second) = (AccountKey::with_last_byte(1), AccountKey::with_last_byte(2));
-        let words = |value: u64| WordIndexMap::from_iter([(U256::from(7), U256::from(value))]);
+        let (first, second) = (1, 2);
+        let words = |value: u64| WordIndexMap::from_iter([(7, U256::from(value))]);
         let reverts = Reverts::new(vec![BlockReverts {
             accounts: vec![],
             storage: AccountKeyMap::from_iter([(second, words(2)), (first, words(1))]),
@@ -228,14 +227,8 @@ mod test {
         assert_eq!(
             reverts.to_plain_state_reverts().storage,
             vec![vec![
-                PlainStorageRevert {
-                    account: first,
-                    storage_revert: vec![(U256::from(7), U256::from(1))]
-                },
-                PlainStorageRevert {
-                    account: second,
-                    storage_revert: vec![(U256::from(7), U256::from(2))]
-                },
+                PlainStorageRevert { account: first, storage_revert: vec![(7, U256::from(1))] },
+                PlainStorageRevert { account: second, storage_revert: vec![(7, U256::from(2))] },
             ]]
         );
     }

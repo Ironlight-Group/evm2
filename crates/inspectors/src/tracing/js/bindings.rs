@@ -32,6 +32,7 @@ use core::{
     ops::Range,
 };
 use evm2::{
+    DatabaseError, account_key,
     bytecode::Bytecode,
     evm::{AccountInfo, DbResult, DynDatabase, PendingState, State},
     interpreter::{
@@ -602,7 +603,8 @@ impl EvmDbReader for ChangesDbReader<'_> {
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
         // Storage is always read from the backing database, not the transaction changes.
-        self.db.get_storage(address, slot)
+        let word = evm2::word_index(slot).map_err(|err| DatabaseError::new(err, false))?;
+        self.db.get_storage(&account_key(address), &word)
     }
 }
 
@@ -1132,7 +1134,10 @@ mod tests {
     use alloc::vec;
     use boa_engine::{Source, object::builtins::JsUint8Array};
     use core::convert::Infallible;
-    use evm2::evm::{Database, Db, InMemoryDB};
+    use evm2::{
+        AccountKey, WordIndex,
+        evm::{Database, Db, InMemoryDB},
+    };
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Records and enters a step with the given pre- and post-execution stack.
@@ -1359,8 +1364,17 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
-            Ok(if *address == self.address && *key == self.slot { self.value } else { Word::ZERO })
+        fn get_storage(
+            &mut self,
+            account: &AccountKey,
+            word: &WordIndex,
+        ) -> Result<Word, Self::Error> {
+            let slot = Word::from(*word);
+            Ok(if *account == account_key(&self.address) && slot == self.slot {
+                self.value
+            } else {
+                Word::ZERO
+            })
         }
 
         fn get_block_hash(&mut self, _number: &Word) -> Result<B256, Self::Error> {

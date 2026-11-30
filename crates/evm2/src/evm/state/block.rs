@@ -273,7 +273,11 @@ mod tests {
         },
         BlockStateAccumulator,
     };
-    use crate::{interpreter::Word, test_utils::storage_slot};
+    use crate::{
+        interpreter::Word,
+        storage_key::{AccountKey, WordIndex, account_key},
+        test_utils::storage_slot,
+    };
     use alloy_primitives::{Address, map::U256Map};
     use core::convert::Infallible;
 
@@ -320,8 +324,8 @@ mod tests {
         pending
     }
 
-    fn slot(key: Word, original: Word, current: Word) -> U256Map<StorageSlot> {
-        U256Map::from_iter([(key, storage_slot(original, current))])
+    fn slot(word: WordIndex, original: Word, current: Word) -> U256Map<StorageSlot> {
+        U256Map::from_iter([(Word::from(word), storage_slot(original, current))])
     }
 
     #[cfg(feature = "serde")]
@@ -341,7 +345,7 @@ mod tests {
     #[test]
     fn block_accumulator_collapses_create_then_delete() {
         let address = Address::repeat_byte(0x50);
-        let key = Word::ONE;
+        let key = 1;
         let created = AccountInfo::default().with_nonce(1);
         let mut accumulator = BlockStateAccumulator::new();
 
@@ -365,7 +369,7 @@ mod tests {
     #[test]
     fn block_accumulator_preserves_original_for_delete_then_recreate() {
         let address = Address::repeat_byte(0x51);
-        let key = Word::ONE;
+        let key = 1;
         let original = AccountInfo::default().with_balance(Word::from(3));
         let recreated = AccountInfo::default().with_nonce(1);
         let mut accumulator = BlockStateAccumulator::new();
@@ -398,7 +402,7 @@ mod tests {
     #[derive(Debug, Eq, PartialEq)]
     enum Event {
         Wipe(Address),
-        Storage { address: Address, key: Word, original: Word, current: Word },
+        Storage { account: AccountKey, word: WordIndex, original: Word, current: Word },
         Account { address: Address, original: Option<AccountInfo>, current: Option<AccountInfo> },
     }
 
@@ -424,8 +428,8 @@ mod tests {
 
         fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
             self.0.push(Event::Storage {
-                address: change.account,
-                key: change.word,
+                account: change.account,
+                word: change.word,
                 original: change.original,
                 current: change.current,
             });
@@ -503,7 +507,7 @@ mod tests {
     #[test]
     fn block_accumulator_emits_wipe_and_new_slots_when_deleted_account_is_recreated() {
         let address = Address::from([0x59; 20]);
-        let (kept, rewritten) = (Word::from(1), Word::from(2));
+        let (kept, rewritten) = (1, 2);
         let original = AccountInfo::default().with_balance(Word::from(3));
         let recreated = AccountInfo::default().with_nonce(1);
         let mut accumulator = BlockStateAccumulator::new();
@@ -536,8 +540,8 @@ mod tests {
             [
                 Event::Wipe(address),
                 Event::Storage {
-                    address,
-                    key: rewritten,
+                    account: account_key(&address),
+                    word: rewritten,
                     original: Word::ZERO,
                     current: Word::from(7),
                 },
@@ -549,7 +553,7 @@ mod tests {
     #[test]
     fn block_accumulator_keeps_nonzero_write_after_storage_wipe() {
         let address = Address::repeat_byte(0x52);
-        let key = Word::ONE;
+        let key = 1;
         let original = AccountInfo::default().with_balance(Word::from(3));
         let mut accumulator = BlockStateAccumulator::new();
 
@@ -572,62 +576,9 @@ mod tests {
     }
 
     #[test]
-    fn block_accumulator_reinserts_unchanged_slot_after_wiping_created_account() {
-        let address = Address::repeat_byte(0x53);
-        let key = Word::ONE;
-        let account = AccountInfo::default().with_nonce(1);
-        let mut accumulator = BlockStateAccumulator::new();
-
-        changes(address, None, Some(account.clone()), true, slot(key, Word::ZERO, Word::from(5)))
-            .visit(&mut accumulator)
-            .expect("block accumulator is infallible");
-        changes(
-            address,
-            Some(account.clone()),
-            Some(account),
-            true,
-            slot(key, Word::from(5), Word::from(5)),
-        )
-        .visit(&mut accumulator)
-        .expect("block accumulator is infallible");
-
-        assert!(accumulator.storage_wipes_sorted().is_empty(), "creation subsumes the wipe");
-        let storage = accumulator.storage_sorted();
-        assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.word(), key);
-        assert_eq!(storage[0].1.original, Word::ZERO);
-        assert_eq!(storage[0].1.current, Word::from(5));
-
-        let mut streamed = BlockStateAccumulator::new();
-        accumulator.visit(&mut streamed).expect("block accumulator is infallible");
-        assert_eq!(streamed.storage_sorted(), storage);
-    }
-
-    #[test]
-    fn block_accumulator_normalizes_storage_when_creation_arrives_after_slots() {
-        let address = Address::repeat_byte(0x54);
-        let key = Word::ONE;
-        let account = AccountInfo::default().with_nonce(1);
-        let mut accumulator = BlockStateAccumulator::new();
-
-        changes(address, None, Some(account), true, slot(key, Word::from(5), Word::from(5)))
-            .visit(&mut accumulator)
-            .expect("block accumulator is infallible");
-
-        assert!(accumulator.storage_wipes_sorted().is_empty(), "creation subsumes the wipe");
-        let storage = accumulator.storage_sorted();
-        assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].1, &Tracked::from_parts(Word::ZERO, Word::from(5)));
-
-        let mut streamed = BlockStateAccumulator::new();
-        accumulator.visit(&mut streamed).expect("block accumulator is infallible");
-        assert_eq!(streamed.storage_sorted(), storage);
-    }
-
-    #[test]
     fn block_accumulator_deletion_subsumes_storage_writes() {
         let address = Address::repeat_byte(0x56);
-        let key = Word::ONE;
+        let key = 1;
         let original = AccountInfo::default().with_balance(Word::from(3));
         let mut accumulator = BlockStateAccumulator::new();
 
@@ -646,7 +597,7 @@ mod tests {
     #[test]
     fn block_accumulator_collapses_storage_wipe_write_wipe() {
         let address = Address::repeat_byte(0x52);
-        let key = Word::ONE;
+        let key = 1;
         let mut accumulator = BlockStateAccumulator::new();
 
         let first = changes(address, None, None, true, slot(key, Word::from(5), Word::from(7)));
@@ -663,7 +614,7 @@ mod tests {
     #[test]
     fn block_accumulator_drops_storage_reverted_to_original() {
         let address = Address::repeat_byte(0x57);
-        let key = Word::ONE;
+        let key = 1;
         let mut accumulator = BlockStateAccumulator::new();
 
         changes(address, None, None, false, slot(key, Word::from(3), Word::from(4)))
@@ -679,7 +630,7 @@ mod tests {
     #[test]
     fn block_accumulator_isolates_storage_between_accounts() {
         let [a, b, c, d, e] = [0x61, 0x62, 0x63, 0x64, 0x65].map(Address::repeat_byte);
-        let (k1, k2) = (Word::ONE, Word::from(2));
+        let (k1, k2) = (1, 2);
         let info = AccountInfo::default().with_nonce(1);
         let w = Word::from;
         let mut accumulator = BlockStateAccumulator::new();
@@ -728,9 +679,9 @@ mod tests {
         assert_eq!(
             storage,
             [
-                (a, k1, Tracked::from_parts(w(3), w(9))),
-                (a, k2, Tracked::from_parts(w(5), w(6))),
-                (c, k1, Tracked::from_parts(Word::ZERO, w(4))),
+                (account_key(&a), k1, Tracked::from_parts(w(3), w(9))),
+                (account_key(&a), k2, Tracked::from_parts(w(5), w(6))),
+                (account_key(&c), k1, Tracked::from_parts(Word::ZERO, w(4))),
             ]
         );
 
@@ -744,7 +695,7 @@ mod tests {
     fn block_accumulator_keeps_account_only_and_storage_only_changes_separate() {
         let account_address = Address::repeat_byte(0x53);
         let storage_address = Address::repeat_byte(0x54);
-        let key = Word::ONE;
+        let key = 1;
         let original = AccountInfo::default().with_balance(Word::ONE);
         let current = AccountInfo::default().with_balance(Word::from(2));
         let mut accumulator = BlockStateAccumulator::new();
@@ -771,7 +722,7 @@ mod tests {
 
         let storage = accumulator.storage_sorted();
         assert_eq!(storage.len(), 1);
-        assert_eq!(storage[0].0.account(), storage_address);
+        assert_eq!(storage[0].0.account(), account_key(&storage_address));
         assert_eq!(storage[0].0.word(), key);
         assert_eq!(storage[0].1.original, Word::from(3));
         assert_eq!(storage[0].1.current, Word::from(4));

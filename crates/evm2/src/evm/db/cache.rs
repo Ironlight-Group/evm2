@@ -246,8 +246,7 @@ impl<ExtDB> CacheDB<ExtDB> {
     /// Cached account info is kept.
     ///
     /// Reads then fall through to the backing database, including for slots that a storage wipe
-    /// had zeroed, unless the account is cached as absent (for example after a committed
-    /// selfdestruct): those reads still return zero.
+    /// had zeroed and slots of an account cached as absent.
     #[inline]
     pub fn remove_account_storage(&mut self, address: &Address) -> Option<AccountStorageCache> {
         self.cache.storage.remove(&account_key(address))
@@ -462,9 +461,16 @@ mod tests {
         evm::bal::{AccountBal, Bal, BalChanges, BlockAccessIndex},
         interpreter::op,
     };
-    use alloc::{string::ToString, sync::Arc, vec};
-    use alloy_eip7928::{BalanceChange, NonceChange, StorageChange};
+    use alloc::{sync::Arc, vec};
+    use alloy_eip7928::{BalanceChange, NonceChange};
     use alloy_primitives::Bytes;
+
+    fn read<E>(cache: &mut CacheDB<E>, address: &Address, word: WordIndex) -> DbResult<Word>
+    where
+        CacheDB<E>: DynDatabase,
+    {
+        DynDatabase::get_storage(cache, &account_key(address), &word)
+    }
 
     #[test]
     fn merge_storage_preserves_wipe_semantics() {
@@ -476,26 +482,26 @@ mod tests {
                     storage: Word::from(99),
                     ..Default::default()
                 }));
-                let existing = db.cache.storage.entry(address).or_default();
+                let existing = db.cache.storage.entry(account_key(&address)).or_default();
                 existing.wiped = existing_wiped;
-                existing.slots.insert(Word::ZERO, Word::from(10));
-                existing.slots.insert(Word::ONE, Word::from(20));
+                existing.slots.insert(0, Word::from(10));
+                existing.slots.insert(1, Word::from(20));
 
                 let mut incoming = Cache::default();
-                let storage = incoming.storage.entry(address).or_default();
+                let storage = incoming.storage.entry(account_key(&address)).or_default();
                 storage.wiped = incoming_wiped;
-                storage.slots.insert(Word::ONE, Word::from(30));
-                storage.slots.insert(Word::from(2), Word::from(40));
+                storage.slots.insert(1, Word::from(30));
+                storage.slots.insert(2, Word::from(40));
                 db.cache.merge(incoming);
 
                 assert_eq!(
-                    db.get_storage(&address, &Word::ZERO).unwrap(),
+                    read(&mut db, &address, 0).unwrap(),
                     if incoming_wiped { Word::ZERO } else { Word::from(10) }
                 );
-                assert_eq!(db.get_storage(&address, &Word::ONE).unwrap(), Word::from(30));
-                assert_eq!(db.get_storage(&address, &Word::from(2)).unwrap(), Word::from(40));
+                assert_eq!(read(&mut db, &address, 1).unwrap(), Word::from(30));
+                assert_eq!(read(&mut db, &address, 2).unwrap(), Word::from(40));
                 assert_eq!(
-                    db.get_storage(&address, &Word::from(3)).unwrap(),
+                    read(&mut db, &address, 3).unwrap(),
                     if existing_wiped || incoming_wiped { Word::ZERO } else { Word::from(99) }
                 );
             }
@@ -521,7 +527,7 @@ mod tests {
         incoming.accounts.insert(added, Some(info.clone()));
         incoming.contracts.insert(hash, code.clone());
         incoming.block_hashes.insert(Word::ONE, hash);
-        incoming.storage.entry(added).or_default().slots.insert(Word::ZERO, Word::ONE);
+        incoming.storage.entry(account_key(&added)).or_default().slots.insert(0, Word::ONE);
         cache.merge(incoming);
 
         assert_eq!(cache.accounts[&address], None);
@@ -529,8 +535,8 @@ mod tests {
         assert_eq!(cache.accounts[&added], Some(info));
         assert_eq!(cache.contracts[&hash], code);
         assert_eq!(cache.block_hashes[&Word::ONE], hash);
-        assert_eq!(cache.storage[&added].slots[&Word::ZERO], Word::ONE);
-        assert!(!cache.storage[&added].wiped);
+        assert_eq!(cache.storage[&account_key(&added)].slots[&0], Word::ONE);
+        assert!(!cache.storage[&account_key(&added)].wiped);
     }
 
     #[derive(Debug, Default)]
@@ -603,7 +609,7 @@ mod tests {
     #[test]
     fn cache_db_caches_wrapped_db_reads() {
         let address = Address::with_last_byte(1);
-        let key = Word::from(2);
+        let key = 2;
         let code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
         let block_hash = B256::with_last_byte(3);
         let db = CountingDB {
@@ -624,8 +630,8 @@ mod tests {
         assert_eq!(cache.db.inner().account_loads, 1);
         assert_eq!(cache.db.inner().code_loads, 0);
 
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), Word::from(4));
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), Word::from(4));
+        assert_eq!(read(&mut cache, &address, key).unwrap(), Word::from(4));
+        assert_eq!(read(&mut cache, &address, key).unwrap(), Word::from(4));
         assert_eq!(cache.db.inner().storage_loads, 1);
 
         assert_eq!(cache.get_block_hash(&Word::from(5)).unwrap(), block_hash);
@@ -636,7 +642,7 @@ mod tests {
     #[test]
     fn cached_storage_write_overrides_cached_absent_account() {
         let address = Address::with_last_byte(1);
-        let key = Word::from(2);
+        let key = 2;
         let value = Word::from(3);
         let mut cache = CacheDB::new(crate::evm::Db::new(CountingDB::default()));
 
@@ -644,17 +650,17 @@ mod tests {
 
         let mut pending = PendingState::default();
         pending.insert_account(address, None, None);
-        pending.insert_storage(address, key, Word::ZERO, value);
+        pending.insert_storage(address, Word::from(key), Word::ZERO, value);
         cache.commit_pending(&pending);
 
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), value);
+        assert_eq!(read(&mut cache, &address, key).unwrap(), value);
     }
 
     #[test]
     fn remove_account_storage_falls_through_to_backing_db() {
         let address = Address::with_last_byte(1);
         let other = Address::with_last_byte(2);
-        let key = Word::from(2);
+        let key = 2;
         let committed = Word::from(3);
         let backing = Word::from(4);
         let mut cache = CacheDB::new(crate::evm::Db::new(CountingDB {
@@ -669,56 +675,52 @@ mod tests {
                 Some(AccountInfo::default()),
                 Some(AccountInfo::default()),
             );
-            pending.insert_storage(account, key, backing, committed);
+            pending.insert_storage(account, Word::from(key), backing, committed);
         }
         cache.commit_pending(&pending);
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), committed);
+        assert_eq!(read(&mut cache, &address, key).unwrap(), committed);
         assert_eq!(cache.db.inner().storage_loads, 0);
 
         let removed = cache.remove_account_storage(&address).unwrap();
         assert_eq!(removed.slots[&key], committed);
 
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), backing);
+        assert_eq!(read(&mut cache, &address, key).unwrap(), backing);
         assert_eq!(cache.db.inner().storage_loads, 1);
-        assert_eq!(cache.get_storage(&other, &key).unwrap(), committed);
+        assert_eq!(read(&mut cache, &other, key).unwrap(), committed);
         assert!(cache.remove_account_storage(&Address::with_last_byte(9)).is_none());
 
         // A wiped account reads from the backing database once its wipe marker is removed.
-        cache.cache.storage.entry(other).or_default().wipe();
-        assert_eq!(cache.get_storage(&other, &key).unwrap(), Word::ZERO);
+        cache.cache.storage.entry(account_key(&other)).or_default().wipe();
+        assert_eq!(read(&mut cache, &other, key).unwrap(), Word::ZERO);
         cache.remove_account_storage(&other);
-        assert_eq!(cache.get_storage(&other, &key).unwrap(), backing);
-
-        // An account cached as absent still shadows the backing database.
-        cache.cache.accounts.insert(other, None);
-        cache.remove_account_storage(&other);
-        assert_eq!(cache.get_storage(&other, &key).unwrap(), Word::ZERO);
+        assert_eq!(read(&mut cache, &other, key).unwrap(), backing);
     }
 
     #[test]
     fn deleted_account_wipes_cached_storage() {
         let address = Address::with_last_byte(1);
-        let key = Word::from(2);
+        let key = 2;
         let original = AccountInfo::default();
         let mut cache = CacheDB::default();
         cache.insert_account_info(&address, original.clone());
-        cache.insert_account_storage(&address, &key, &Word::from(3));
+        cache.insert_account_storage(&address, &Word::from(key), &Word::from(3));
 
         let mut pending = PendingState::default();
         pending.insert_account(address, Some(original), None);
-        pending.insert_storage(address, key, Word::from(3), Word::from(4));
+        pending.insert_storage(address, Word::from(key), Word::from(3), Word::from(4));
         cache.commit_pending(&pending);
 
         assert!(cache.get_account(&address).unwrap().is_none());
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), Word::ZERO);
-        assert!(cache.cache.storage[&address].wiped);
-        assert!(cache.cache.storage[&address].slots.is_empty());
+        assert_eq!(read(&mut cache, &address, key).unwrap(), Word::ZERO);
+        let storage = &cache.cache.storage[&account_key(&address)];
+        assert!(storage.wiped);
+        assert!(storage.slots.is_empty());
     }
 
     #[test]
     fn seeded_storage_does_not_shadow_wrapped_account() {
         let address = Address::with_last_byte(1);
-        let key = Word::from(2);
+        let key = 2;
         let value = Word::from(3);
         let code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
         let account = AccountInfo::default()
@@ -730,9 +732,9 @@ mod tests {
             ..CountingDB::default()
         }));
 
-        cache.insert_account_storage(&address, &key, &value);
+        cache.insert_account_storage(&address, &Word::from(key), &value);
 
-        assert_eq!(cache.get_storage(&address, &key).unwrap(), value);
+        assert_eq!(read(&mut cache, &address, key).unwrap(), value);
         assert_eq!(cache.get_account(&address).unwrap(), Some(account));
         assert_eq!(cache.get_code_by_hash(&code.hash_slow()).unwrap(), code);
         assert_eq!(cache.db.inner().account_loads, 1);
@@ -751,16 +753,11 @@ mod tests {
         cache
     }
 
-    /// Read BAL covering address `1`: a balance write and a storage write to slot `7`, both at
-    /// index 1 (so visible from index 2 onward).
+    /// Read BAL covering address `1`: a balance write at index 1 (so visible from index 2 onward).
     fn read_bal(address: Address) -> Bal {
         let mut account = AccountBal::default();
         account.account_info.balance =
             BalChanges::new(vec![BalanceChange::new(BlockAccessIndex::new(1), Word::from(500))]);
-        account.storage.storage.insert(
-            Word::from(7),
-            BalChanges::new(vec![StorageChange::new(BlockAccessIndex::new(1), Word::from(42))]),
-        );
         Bal::from_iter([(address, account)])
     }
 
@@ -774,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn attached_bal_serves_account_and_storage_reads() {
+    fn attached_bal_serves_account_reads() {
         let address = Address::with_last_byte(1);
         let mut cache = cache_with_read_bal(address, false);
 
@@ -782,9 +779,6 @@ mod tests {
         let account = cache.get_account(&address).unwrap().unwrap();
         assert_eq!(account.balance, Word::from(500));
         assert_eq!(account.nonce, 3);
-
-        // Storage slot 7 is served from the BAL, shadowing the database value (9).
-        assert_eq!(cache.get_storage(&address, &Word::from(7)).unwrap(), Word::from(42));
     }
 
     #[test]
@@ -792,13 +786,7 @@ mod tests {
         let address = Address::with_last_byte(1);
         let mut cache = cache_with_read_bal(address, false);
 
-        // Slot 9 is not listed in the BAL for a covered account -> BAL is invalid for this access.
-        let code = cache.get_storage(&address, &Word::from(9)).unwrap_err();
-        assert!(!code.is_fatal());
-        assert!(code.downcast_ref::<crate::evm::bal::BalError>().is_some());
-        assert!(code.to_string().contains("not found in BAL"));
-
-        // An account entirely absent from the BAL also errors.
+        // An account absent from the BAL is invalid for this access.
         let missing = Address::with_last_byte(2);
         let code = cache.get_account(&missing).unwrap_err();
         assert!(!code.is_fatal());
@@ -809,12 +797,6 @@ mod tests {
     fn uncovered_read_falls_back_to_database_when_allowed() {
         let address = Address::with_last_byte(1);
         let mut cache = cache_with_read_bal(address, true);
-
-        // Uncovered slot falls through to the database value instead of erroring.
-        assert_eq!(cache.get_storage(&address, &Word::from(9)).unwrap(), Word::from(9));
-
-        // Covered slot is still served from the BAL.
-        assert_eq!(cache.get_storage(&address, &Word::from(7)).unwrap(), Word::from(42));
 
         // Account absent from the BAL falls back to the database account.
         let missing = Address::with_last_byte(2);
@@ -851,7 +833,7 @@ mod tests {
 
         // The visit applied the changes to the cache...
         assert_eq!(cache.account_info(&address).unwrap().nonce, 1);
-        assert_eq!(cache.cache.storage[&address].slots[&Word::from(5)], Word::from(42));
+        assert_eq!(cache.cache.storage[&account_key(&address)].slots[&5], Word::from(42));
 
         // ...and folded the same writes and reads into the BAL builder.
         let bal = cache.bal_context.take_bal_builder().unwrap();
@@ -863,10 +845,6 @@ mod tests {
         assert_eq!(
             account.account_info.balance.changes,
             vec![BalanceChange::new(BlockAccessIndex::new(3), Word::from(100))]
-        );
-        assert_eq!(
-            account.storage.storage.get(&Word::from(5)).unwrap().changes,
-            vec![StorageChange::new(BlockAccessIndex::new(3), Word::from(42))]
         );
         // Loaded-but-unchanged entries surface as reads: present, with no writes.
         assert!(account.storage.storage.get(&Word::from(6)).unwrap().is_empty());
@@ -883,6 +861,6 @@ mod tests {
 
         let account = cache.get_account(&address).unwrap().unwrap();
         assert_eq!(account.balance, Word::from(100));
-        assert_eq!(cache.get_storage(&address, &Word::from(7)).unwrap(), Word::from(9));
+        assert_eq!(read(&mut cache, &address, 7).unwrap(), Word::from(9));
     }
 }

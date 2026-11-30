@@ -8,7 +8,7 @@ use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use config::{CustomBlockEnvExt, CustomSpecId, CustomTypes, custom_version};
 use evm2::{
-    Evm, EvmConfigSelector, ExecutionConfig, SpecId, Version,
+    Evm, EvmConfigSelector, ExecutionConfig, SpecId, Version, account_key,
     bytecode::Bytecode,
     env::BlockEnv,
     evm::{
@@ -101,8 +101,8 @@ fn state_change_consumer() -> HandlerResult<()> {
     assert_eq!(
         *storage_change,
         StorageChange {
-            account: target,
-            word: U256::ONE,
+            account: account_key(&target),
+            word: 1,
             original: U256::ZERO,
             current: U256::from(0xdead_u64),
         }

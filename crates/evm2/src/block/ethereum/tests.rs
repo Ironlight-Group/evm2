@@ -105,7 +105,7 @@ fn balance(state: &BundleState, address: Address) -> Option<U256> {
 }
 
 fn storage(state: &BundleState, address: Address, slot: U256) -> Option<U256> {
-    state.storage(&address, &slot)
+    state.storage(&crate::account_key(&address), &crate::word_index(&slot).expect("a storage word"))
 }
 
 #[test]

@@ -24,8 +24,8 @@ use alloy_rpc_types_trace::{
     parity::{Action, CallType},
 };
 use evm2::{
-    AnyError, BaseEvmTypes, DatabaseError, Evm, EvmFeatures, ExecutionConfig, Inspector,
-    InspectorConfig, OpcodeSet, Precompiles, Version,
+    AccountKey, AnyError, BaseEvmTypes, DatabaseError, Evm, EvmFeatures, ExecutionConfig,
+    Inspector, InspectorConfig, OpcodeSet, Precompiles, Version, WordIndex,
     ethereum::ethereum_tx_registry,
     evm::{DbResult, DynDatabase, InMemoryDB},
     interpreter::{Interpreter, Word},

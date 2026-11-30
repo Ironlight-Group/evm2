@@ -823,7 +823,10 @@ fn storage_len(storage: &BundleStorage) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::bundle_state::{PlainStorageRevert, TransitionAccount};
+    use crate::{
+        block::bundle_state::{PlainStorageRevert, TransitionAccount},
+        storage_key::account_key,
+    };
     use alloc::vec;
 
     #[test]
@@ -854,12 +857,16 @@ mod tests {
         Address::repeat_byte(0x61)
     }
 
-    fn slot1() -> U256 {
-        U256::from(5)
+    const fn storage1() -> AccountKey {
+        account_key(&account1())
     }
 
-    fn slot2() -> U256 {
-        U256::from(7)
+    const fn slot1() -> WordIndex {
+        5
+    }
+
+    const fn slot2() -> WordIndex {
+        7
     }
 
     /// Tests bundle one.
@@ -879,7 +886,7 @@ mod tests {
                 ),
             ],
             vec![(
-                account1(),
+                storage1(),
                 vec![
                     (slot1(), (U256::ZERO, U256::from(10))),
                     (slot2(), (U256::ZERO, U256::from(15))),
@@ -887,7 +894,7 @@ mod tests {
             )],
             vec![(
                 vec![(account1(), Some(None)), (account2(), Some(None))],
-                vec![(account1(), vec![(slot1(), U256::ZERO), (slot2(), U256::ZERO)])],
+                vec![(storage1(), vec![(slot1(), U256::ZERO), (slot2(), U256::ZERO)])],
             )],
             vec![],
         )
@@ -902,7 +909,7 @@ mod tests {
                 None,
                 Some(AccountInfo { nonce: 3, balance: U256::from(20), ..Default::default() }),
             )],
-            vec![(account1(), vec![(slot1(), (U256::ZERO, U256::from(15)))])],
+            vec![(storage1(), vec![(slot1(), (U256::ZERO, U256::from(15)))])],
             vec![(
                 vec![(
                     account1(),
@@ -912,7 +919,7 @@ mod tests {
                         ..Default::default()
                     })),
                 )],
-                vec![(account1(), vec![(slot1(), U256::from(10))])],
+                vec![(storage1(), vec![(slot1(), U256::from(10))])],
             )],
             vec![],
         )
@@ -926,7 +933,7 @@ mod tests {
                 AccountInfo { nonce: 1, balance: U256::from(10), ..Default::default() },
             )
             .state_storage(
-                account1(),
+                storage1(),
                 HashMap::from_iter([(slot1(), (U256::ZERO, U256::from(10)))]),
             )
             .state_address(account2())
@@ -936,7 +943,7 @@ mod tests {
             )
             .revert_address(0, account1())
             .revert_account_info(0, account1(), Some(None))
-            .revert_storage(0, account1(), vec![(slot1(), U256::ZERO)])
+            .revert_storage(0, storage1(), vec![(slot1(), U256::ZERO)])
             .revert_account_info(0, account2(), Some(None))
             .build()
     }
@@ -949,7 +956,7 @@ mod tests {
                 AccountInfo { nonce: 3, balance: U256::from(20), ..Default::default() },
             )
             .state_storage(
-                account1(),
+                storage1(),
                 HashMap::from_iter([(slot1(), (U256::ZERO, U256::from(15)))]),
             )
             .revert_address(0, account1())
@@ -958,7 +965,7 @@ mod tests {
                 account1(),
                 Some(Some(AccountInfo { nonce: 1, balance: U256::from(10), ..Default::default() })),
             )
-            .revert_storage(0, account1(), vec![(slot1(), U256::from(10))])
+            .revert_storage(0, storage1(), vec![(slot1(), U256::from(10))])
             .build()
     }
 
@@ -979,7 +986,10 @@ mod tests {
             TransitionAccount { info: Some(info), ..TransitionAccount::new_empty_eip161() };
         let recreate_storage = (slot2(), StorageSlot::new_changed(U256::ZERO, U256::from(5)));
         let transitions = |transition, word| TransitionState {
-            storage: BundleStorage::from_iter([(address, HashMap::from_iter([word]))]),
+            storage: BundleStorage::from_iter([(
+                account_key(&address),
+                HashMap::from_iter([word]),
+            )]),
             ..TransitionState::single(address, transition)
         };
         let block_bundle = |transition, word| {
@@ -1010,8 +1020,8 @@ mod tests {
         );
         assert_eq!(merged.state[&address].status, AccountStatus::DestroyedChanged);
         // The destroyed account's word and the recreated account's word are both still there.
-        assert_eq!(merged.storage(&address, &slot1()), Some(U256::ZERO));
-        assert_eq!(merged.storage(&address, &slot2()), Some(U256::from(5)));
+        assert_eq!(merged.storage(&account_key(&address), &slot1()), Some(U256::ZERO));
+        assert_eq!(merged.storage(&account_key(&address), &slot2()), Some(U256::from(5)));
         assert_eq!(merged.reverts, cumulative.reverts);
 
         merged.revert(1);
@@ -1157,8 +1167,8 @@ mod tests {
 
         // test2 extension
         // The destroyed account keeps the words of b1, and the revert of b2 is as b2 made it.
-        assert_eq!(b1.storage(&account1(), &slot1()), Some(U256::from(15)));
-        assert_eq!(b1.storage(&account1(), &slot2()), Some(U256::from(15)));
+        assert_eq!(b1.storage(&storage1(), &slot1()), Some(U256::from(15)));
+        assert_eq!(b1.storage(&storage1(), &slot2()), Some(U256::from(15)));
         assert_eq!(b1.reverts[0], base_bundle1.reverts[0]);
         assert_eq!(b1.reverts[1].storage, base_bundle2.reverts[0].storage);
 
@@ -1181,21 +1191,21 @@ mod tests {
         let account = bundle.state.get_mut(&account1()).unwrap();
         account.status = AccountStatus::Destroyed;
         account.info = None;
-        bundle.storage.get_mut(&account1()).unwrap().insert(slot2(), StorageSlot::new(U256::ONE));
+        bundle.storage.get_mut(&storage1()).unwrap().insert(slot2(), StorageSlot::new(U256::ONE));
 
         let changeset = bundle.to_plain_state(OriginalValuesKnown::Yes);
         assert_eq!(
             changeset.storage,
             [PlainStorageChangeset {
-                account: account1(),
+                account: storage1(),
                 storage: vec![(slot1(), U256::from(10))]
             }]
         );
         assert_eq!(
             bundle.reverts.to_plain_state_reverts().storage[0],
             [PlainStorageRevert {
-                account: account1(),
-                storage_revert: bundle.reverts[0].storage[&account1()]
+                account: storage1(),
+                storage_revert: bundle.reverts[0].storage[&storage1()]
                     .iter()
                     .map(|(word, value)| (*word, *value))
                     .collect(),
@@ -1205,7 +1215,7 @@ mod tests {
 
     #[test]
     fn storage_read_ignores_account_status() {
-        let unwritten = U256::from(9);
+        let unwritten = 9;
         for status in [
             AccountStatus::LoadedNotExisting,
             AccountStatus::InMemoryChange,
@@ -1215,8 +1225,8 @@ mod tests {
         ] {
             let mut bundle = test_bundle1();
             bundle.state.get_mut(&account1()).unwrap().status = status;
-            assert_eq!(bundle.storage(&account1(), &slot1()), Some(U256::from(10)));
-            assert_eq!(bundle.storage(&account1(), &unwritten), None, "{status:?}");
+            assert_eq!(bundle.storage(&storage1(), &slot1()), Some(U256::from(10)));
+            assert_eq!(bundle.storage(&storage1(), &unwritten), None, "{status:?}");
         }
     }
 
@@ -1227,7 +1237,7 @@ mod tests {
         bundle.apply_transitions_and_create_reverts(
             TransitionState {
                 storage: BundleStorage::from_iter([(
-                    account1(),
+                    storage1(),
                     HashMap::from_iter([(slot1(), word)]),
                 )]),
                 ..Default::default()
@@ -1236,12 +1246,12 @@ mod tests {
         );
         assert!(bundle.state.is_empty());
         assert!(!bundle.is_empty());
-        assert_eq!(bundle.storage(&account1(), &slot1()), Some(U256::from(8)));
-        assert_eq!(bundle.reverts[0].storage[&account1()][&slot1()], U256::from(7));
+        assert_eq!(bundle.storage(&storage1(), &slot1()), Some(U256::from(8)));
+        assert_eq!(bundle.reverts[0].storage[&storage1()][&slot1()], U256::from(7));
         assert_eq!(bundle.size_hint(), 2);
 
         assert!(bundle.revert_latest());
-        assert_eq!(bundle.storage(&account1(), &slot1()), Some(U256::from(7)));
+        assert_eq!(bundle.storage(&storage1(), &slot1()), Some(U256::from(7)));
     }
 
     #[test]
@@ -1277,7 +1287,7 @@ mod tests {
             .revert_address(2, account2())
             .revert_account_info(0, account1(), Some(None))
             .revert_account_info(2, account2(), None)
-            .revert_storage(0, account1(), vec![(slot1(), U256::from(10))])
+            .revert_storage(0, storage1(), vec![(slot1(), U256::from(10))])
             .build();
 
         assert_eq!(state.reverts.len(), 4);
@@ -1285,7 +1295,7 @@ mod tests {
         assert_eq!(state.reverts[3], BlockReverts::default());
         assert_eq!(state.reverts[0].accounts.len(), 1);
         assert_eq!(state.reverts[2].accounts.len(), 1);
-        assert_eq!(state.reverts[0].storage[&account1()][&slot1()], U256::from(10));
+        assert_eq!(state.reverts[0].storage[&storage1()][&slot1()], U256::from(10));
 
         let (addr1, revert1) = &state.reverts[0].accounts[0];
         assert_eq!(addr1, &account1());
@@ -1385,8 +1395,8 @@ mod tests {
 
         // Test get_state_storage_mut
         assert!(builder.get_state_storage_mut().is_empty());
-        builder.get_state_storage_mut().insert(account1(), HashMap::default());
-        assert!(builder.get_state_storage_mut().contains_key(&account1()));
+        builder.get_state_storage_mut().insert(storage1(), HashMap::default());
+        assert!(builder.get_state_storage_mut().contains_key(&storage1()));
 
         // Test get_reverts_mut
         assert!(builder.get_reverts_mut().is_empty());
@@ -1403,8 +1413,8 @@ mod tests {
 
         // Test get_revert_storage_mut
         assert!(builder.get_revert_storage_mut().is_empty());
-        builder.get_revert_storage_mut().insert((0, account1()), vec![(slot1(), U256::ZERO)]);
-        assert!(builder.get_revert_storage_mut().contains_key(&(0, account1())));
+        builder.get_revert_storage_mut().insert((0, storage1()), vec![(slot1(), U256::ZERO)]);
+        assert!(builder.get_revert_storage_mut().contains_key(&(0, storage1())));
 
         // Test get_contracts_mut
         assert!(builder.get_contracts_mut().is_empty());
