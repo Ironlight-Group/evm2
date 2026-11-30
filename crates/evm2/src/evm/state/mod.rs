@@ -31,10 +31,10 @@ use super::{
     db::{Cache, CacheDB, DbResult, DynDatabase, EmptyDB, boxed_dyn_database},
 };
 use crate::{
-    DatabaseError, EvmFeatures, LoadError, Version,
+    EvmFeatures, LoadError, Version,
     bytecode::Bytecode,
     interpreter::{InstrStop, Word},
-    storage_key::{account_key, word_index},
+    storage_key::read_slot,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{
@@ -212,10 +212,7 @@ impl StateInner<'_> {
     /// Reads a slot absent from the overlay from the database, by its account's id.
     #[inline]
     fn read_unloaded_slot(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        // Every slot enters the overlay through here, so the overlay holds no slot past the last
-        // storage word.
-        let word = word_index(key).map_err(|err| DatabaseError::new(err, false))?;
-        self.database.get_storage(&account_key(address), &word)
+        read_slot(&mut self.database, address, key)
     }
 }
 
@@ -472,8 +469,7 @@ impl<'a> State<'a> {
     /// ignoring the in-flight transaction overlay.
     #[inline]
     pub fn read_committed_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        let word = word_index(key).map_err(|err| DatabaseError::new(err, false))?;
-        self.inner.database.get_storage(&account_key(address), &word)
+        read_slot(&mut self.inner.database, address, key)
     }
 
     /// Takes logs emitted by the current in-flight transaction.

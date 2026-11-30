@@ -32,7 +32,6 @@ use core::{
     ops::Range,
 };
 use evm2::{
-    DatabaseError, account_key,
     bytecode::Bytecode,
     evm::{AccountInfo, DbResult, DynDatabase, PendingState, State},
     interpreter::{
@@ -43,6 +42,7 @@ use evm2::{
             op::{PUSH0, PUSH32},
         },
     },
+    read_slot,
 };
 
 /// Shared mutable state captured by JS native functions.
@@ -603,8 +603,7 @@ impl EvmDbReader for ChangesDbReader<'_> {
 
     fn read_state(&mut self, address: &Address, slot: &Word) -> DbResult<Word> {
         // Storage is always read from the backing database, not the transaction changes.
-        let word = evm2::word_index(slot).map_err(|err| DatabaseError::new(err, false))?;
-        self.db.get_storage(&account_key(address), &word)
+        read_slot(self.db, address, slot)
     }
 }
 
@@ -1135,8 +1134,9 @@ mod tests {
     use boa_engine::{Source, object::builtins::JsUint8Array};
     use core::convert::Infallible;
     use evm2::{
-        AccountKey, WordIndex,
+        AccountKey, WordIndex, account_key,
         evm::{Database, Db, InMemoryDB},
+        word_slot,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -1369,7 +1369,7 @@ mod tests {
             account: &AccountKey,
             word: &WordIndex,
         ) -> Result<Word, Self::Error> {
-            let slot = Word::from(*word);
+            let slot = word_slot(*word);
             Ok(if *account == account_key(&self.address) && slot == self.slot {
                 self.value
             } else {

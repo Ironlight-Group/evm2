@@ -198,7 +198,7 @@ mod tests {
     };
     use crate::{
         interpreter::Word,
-        storage_key::{AccountKey, WordIndex, account_key},
+        storage_key::{AccountKey, WordIndex, account_key, word_slot},
         test_utils::storage_slot,
     };
     use alloy_primitives::{Address, map::U256Map};
@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn slot(word: WordIndex, original: Word, current: Word) -> U256Map<StorageSlot> {
-        U256Map::from_iter([(Word::from(word), storage_slot(original, current))])
+        U256Map::from_iter([(word_slot(word), storage_slot(original, current))])
     }
 
     #[cfg(feature = "serde")]

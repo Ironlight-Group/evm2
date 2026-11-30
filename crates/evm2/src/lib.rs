@@ -55,8 +55,8 @@ pub use spec_id::{ParseSpecIdError, SpecId};
 mod once_lock;
 mod storage_key;
 pub use storage_key::{
-    AccountKey, AccountKeyMap, SlotOutOfRange, StorageKey, StorageKeyMap, StorageKeySet, WordIndex,
-    WordIndexMap, account_key, word_index,
+    ACCOUNT_KEY_LEN, AccountKey, AccountKeyMap, SlotOutOfRange, StorageKey, WORD_INDEX_LEN,
+    WordIndex, WordIndexMap, account_key, read_slot, word_index, word_slot,
 };
 
 #[cfg(test)]

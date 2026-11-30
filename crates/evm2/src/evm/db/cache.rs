@@ -12,10 +12,7 @@ use crate::{
         },
     },
     interpreter::Word,
-    storage_key::{
-        AccountKey, AccountKeyMap, WordIndex, WordIndexMap, account_key, loaded_word_index,
-        word_index,
-    },
+    storage_key::{AccountKey, AccountKeyMap, WordIndex, WordIndexMap, account_key, word_index},
 };
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY,
@@ -149,11 +146,10 @@ impl<ExtDB> CacheDB<ExtDB> {
         self.bal_context.commit(TxStateChanges::new(accounts));
 
         for (&address, entry) in accounts {
-            let mut changed_slots = entry.storage.changed_slots().peekable();
-            if changed_slots.peek().is_some() {
-                self.cache.storage.entry(account_key(&address)).or_default().slots.extend(
-                    changed_slots.map(|(key, slot)| (loaded_word_index(key), slot.current)),
-                );
+            let mut changed_words = entry.storage.changed_words().peekable();
+            if changed_words.peek().is_some() {
+                let storage = self.cache.storage.entry(account_key(&address)).or_default();
+                storage.slots.extend(changed_words.map(|(word, slot)| (word, slot.current)));
             }
 
             if let Some((code_hash, code)) = entry.changed_code() {
@@ -207,10 +203,18 @@ impl<ExtDB> CacheDB<ExtDB> {
     /// Inserts persistent storage without modifying cached account info.
     ///
     /// # Panics
-    /// When `key` is past the last storage word.
+    /// When `key` is past the last storage word, see [`word_index`]. Callers that hold a word
+    /// index use [`Self::insert_account_word`].
     #[inline]
     pub fn insert_account_storage(&mut self, address: &Address, key: &Word, value: &Word) {
-        let word = word_index(key).expect("a stored slot is a storage word");
+        let word = word_index(key).expect("slot past the last storage word, see `word_index`");
+        self.insert_account_word(address, word, value);
+    }
+
+    /// Inserts the persistent storage word `word` of `address` without modifying cached account
+    /// info.
+    #[inline]
+    pub fn insert_account_word(&mut self, address: &Address, word: WordIndex, value: &Word) {
         self.cache.storage.entry(account_key(address)).or_default().slots.insert(word, *value);
     }
 
@@ -406,6 +410,7 @@ mod tests {
     use crate::{
         evm::bal::{AccountBal, Bal, BalChanges, BlockAccessIndex},
         interpreter::op,
+        storage_key::word_slot,
     };
     use alloc::{sync::Arc, vec};
     use alloy_eip7928::{BalanceChange, NonceChange};
@@ -583,7 +588,7 @@ mod tests {
 
         let mut pending = PendingState::default();
         pending.insert_account(address, None, None);
-        pending.insert_storage(address, Word::from(key), Word::ZERO, value);
+        pending.insert_storage(address, word_slot(key), Word::ZERO, value);
         cache.commit_pending(&pending);
 
         assert_eq!(read(&mut cache, &address, key).unwrap(), value);
@@ -608,7 +613,7 @@ mod tests {
                 Some(AccountInfo::default()),
                 Some(AccountInfo::default()),
             );
-            pending.insert_storage(account, Word::from(key), backing, committed);
+            pending.insert_storage(account, word_slot(key), backing, committed);
         }
         cache.commit_pending(&pending);
         assert_eq!(read(&mut cache, &address, key).unwrap(), committed);
@@ -630,12 +635,12 @@ mod tests {
         let original = AccountInfo::default();
         let mut cache = CacheDB::default();
         cache.insert_account_info(&address, original.clone());
-        cache.insert_account_storage(&address, &Word::from(written), &Word::from(3));
-        cache.insert_account_storage(&address, &Word::from(unwritten), &Word::from(5));
+        cache.insert_account_word(&address, written, &Word::from(3));
+        cache.insert_account_word(&address, unwritten, &Word::from(5));
 
         let mut pending = PendingState::default();
         pending.insert_account(address, Some(original), None);
-        pending.insert_storage(address, Word::from(written), Word::from(3), Word::from(4));
+        pending.insert_storage(address, word_slot(written), Word::from(3), Word::from(4));
         cache.commit_pending(&pending);
 
         assert!(cache.get_account(&address).unwrap().is_none());
@@ -658,12 +663,22 @@ mod tests {
             ..CountingDB::default()
         }));
 
-        cache.insert_account_storage(&address, &Word::from(key), &value);
+        cache.insert_account_word(&address, key, &value);
 
         assert_eq!(read(&mut cache, &address, key).unwrap(), value);
         assert_eq!(cache.get_account(&address).unwrap(), Some(account));
         assert_eq!(cache.get_code_by_hash(&code.hash_slow()).unwrap(), code);
         assert_eq!(cache.db.inner().account_loads, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "slot past the last storage word")]
+    fn insert_account_storage_refuses_a_slot_past_the_last_word() {
+        InMemoryDB::default().insert_account_storage(
+            &Address::ZERO,
+            &Word::from(1u64 << 32),
+            &Word::ONE,
+        );
     }
 
     /// A counting cache with an attached read BAL positioned at index 2.
